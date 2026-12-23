@@ -20,6 +20,7 @@
 #include "vr/retrace_phase_lock.h"
 #include <aurora/eye_trace.h>
 #include <aurora/gfx.h>
+#include <SDL3/SDL_events.h>
 
 #include <algorithm>
 #include <array>
@@ -1270,6 +1271,18 @@ private:
         aurora_set_stereo_panel_layer(false);
         running_.store(false, std::memory_order_release);
         SetSessionActive(false);
+#if defined(MKW_HEADSET_STEAM_FRAME) && !defined(__ANDROID__)
+        // Closed from SteamVR's dashboard, or SteamVR itself is going away. There is no other screen
+        // to go on playing on, so quit the way the settings panel does.
+        if (!stop_.load(std::memory_order_acquire) && runtime_->ShouldExit()) {
+            RT_LOG(RT_TAG_RUNTIME) << "SteamVR asked the game to close; quitting" << std::endl;
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            if (!SDL_PushEvent(&quit)) {
+                RT_LOG(RT_TAG_RUNTIME) << "Could not queue the quit request: " << SDL_GetError() << std::endl;
+            }
+        }
+#endif
         if (!stop_.load(std::memory_order_acquire)) {
             // A runtime/backend failure can happen while Aurora is submitting.
             // Ask the producer to reach a safe frame boundary, drain Aurora,
