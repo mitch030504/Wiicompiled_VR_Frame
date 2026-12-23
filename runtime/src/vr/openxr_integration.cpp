@@ -33,6 +33,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -605,13 +606,8 @@ public:
         aurora_set_stereo_stop_at_display_copy(true);
         aurora_set_stereo_skip_copy_clears(false);
         aurora_set_stereo_single_pass_eyes(true);
-        aurora_set_stereo_multiview(RuntimeConfigFile::VrMultiview());
-        RT_LOG(RT_TAG_RUNTIME) << "OpenXR: Vulkan multiview "
-                               << (aurora_stereo_multiview_available()
-                                       ? (RuntimeConfigFile::VrMultiview() ? "on: both eyes in one render pass"
-                                                                           : "available but off ([vr] multiview)")
-                                       : "unavailable on this Dawn or device")
-                               << std::endl;
+        shared_eye_pass_.reset();
+        UpdateSharedEyePass();
         WithdrawPublishedFrame();
         aurora_set_stereo_frame_provider(&OpenXRIntegration::ProvideStereoFrame, this);
         provider_registered_ = true;
@@ -1597,6 +1593,7 @@ private:
                          position_valid && base_position_valid_, units_per_meter,
                          lean_back_radians, destination.eyes[eye].viewFromCenter);
         }
+        UpdateSharedEyePass();
         BuildEyeGaze(source, destination);
         // Voice chat places race voices around the listener's head.
         OpenXRPublishHeadRotation(destination.eyes[0].viewFromCenter);
@@ -1612,6 +1609,24 @@ private:
                                         pose.orientation.y, pose.orientation.z, pose.orientation.w);
             }
         }
+    }
+
+    // [vr] multiview, unless foveation follows the gaze. All three settings are live.
+    void UpdateSharedEyePass() {
+        const bool shared = eye_gaze::SharedEyePass(
+            RuntimeConfigFile::VrMultiview(), input_ != nullptr && input_->GazeOffered(),
+            RuntimeConfigFile::VrEyeTrackedFoveation(), RuntimeConfigFile::VrFoveation() != "off");
+        if (shared_eye_pass_ == shared) {
+            return;
+        }
+        shared_eye_pass_ = shared;
+        aurora_set_stereo_multiview(shared);
+        RT_LOG(RT_TAG_RUNTIME) << "OpenXR: Vulkan multiview "
+                               << (!aurora_stereo_multiview_available() ? "unavailable on this Dawn or device"
+                                   : shared                             ? "on: both eyes in one render pass"
+                                   : RuntimeConfigFile::VrMultiview()   ? "off: foveation follows the gaze"
+                                                                        : "available but off ([vr] multiview)")
+                               << std::endl;
     }
 
     // Eye-tracked foveation: where the eyes look, in each eye's own view (the views may be canted),
@@ -2223,6 +2238,7 @@ private:
     uint32_t timing_submissions_ = 0;
     RetracePhaseLock retrace_lock_; // pacing thread only
     eye_gaze::BlinkHold blink_hold_; // pacing thread only
+    std::optional<bool> shared_eye_pass_; // set before the pacing thread starts, then its own
     std::atomic<int64_t> retrace_nudge_{0};
     // [vr] adaptive_resolution: measured on the pacing thread, read where eyes are published.
     AdaptiveResolution adaptive_resolution_;

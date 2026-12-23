@@ -362,7 +362,7 @@ D-pad in `"gamepad"` mode). Right X and Y are the gamepad's X and Y and do nothi
 The table is in the README, Controls.
 
 **Motion.** Each XR frame the aim and grip poses are located at the measured current time
-(`XR_KHR_win32_convert_performance_counter_time`, `XR_KHR_convert_timespec_time` on Android), not
+(`XR_KHR_win32_convert_performance_counter_time`, `XR_KHR_convert_timespec_time` elsewhere), not
 the predicted display time, whose extrapolation sprays fast wrist motion. The grip's linear
 velocity, averaged with one derived from its position, is differentiated over XrTime into
 acceleration; gravity is added and the result is expressed in the aim pose's frame. KPAD's
@@ -1431,8 +1431,10 @@ turned into tangents of each eye's view (`vr/eye_gaze.h`), which `AuroraStereoFr
 `gaze`/`gazeValid`. Aurora centres the level's rings, each widened by 8 degrees to cover the lag
 and error of tracking, on the gaze snapped to a cell of two map texels (about 3 degrees), keeping up
 to 128 maps per eye, one per cell looked at, and binds a new one once
-its upload completes, the previous map staying bound meanwhile. Without a tracked gaze (a blink, no
-tracker, the setting off) the map is the forward one above, unchanged. The README's How it works
+its upload completes, the previous map staying bound meanwhile. The eyes are then drawn in a pass each:
+`[vr] multiview`'s shared pass has one fixed map, so it is switched off while a gaze is offered and
+foveation is on (`eye_gaze::SharedEyePass`; the log says "off: foveation follows the gaze"). Without a
+tracked gaze (a blink, no tracker, the setting off) the map is the forward one above, unchanged. The README's How it works
 covers the Steam Frame.
 The geometry side has since been cut by the eye's last pass discarding its depth and stencil and by
 the resident geometry cache with native vertex input (`[video] deindex_vertices`, `geometry_cache_mb`,
@@ -1461,8 +1463,8 @@ after the first 15. "Even" is the share of game frames shown for exactly two ref
 - **Fast cores.** SteamOS gives user programs cores 0 to 4, which head tracking also uses.
   `UseFastCores` in `runtime/src/main.cpp` moves the game to 5 to 7: 74 % even became 99 %.
 - **Clock lock.** See `repeat_frames` above and `runtime/include/vr/retrace_phase_lock.h`.
-- **Both eyes in one pass.** `[vr] multiview`. Captured pictures of both eyes look the same as with
-  separate passes; the GPU time is about the same.
+- **Both eyes in one pass.** `[vr] multiview`, unless foveation follows the gaze. Captured pictures of
+  both eyes look the same as with separate passes; the GPU time is about the same.
 - **Direct drawing with foveation off.** Mesa's Turnip driver chooses between tiles and drawing
   straight to memory for each render pass. With `foveation = "off"` the game sets
   `TU_DEBUG=sysmem` before the runtime creates its Vulkan instance, so it always draws directly.
