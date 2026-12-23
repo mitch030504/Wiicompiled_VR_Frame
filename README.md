@@ -198,13 +198,15 @@ on the Frame. Quit the game before editing the file, since the game saves its se
 | `[vr] render_scale` | `1.0` | The full size SteamVR asks for. With SteamVR's resolution at 2160 (below) that is the panels' own 2160x2160, at 8 to 10 ms of GPU time a frame. The default, `0.8`, takes 1 to 2 ms less. The log's `Stereo eye replay targets` line shows the size you get. |
 | `[vr] foveation` | `medium` (default) | `off` shades every pixel, at 1 to 2 ms more a frame. Restart the game after switching it on or off. See [Known issues](#known-issues) if images double. |
 | `[vr] repeat_frames` | `true` (default) | Without it SteamVR halves the game's rate and fills in refreshes itself. |
-| `[vr] frame_interpolation_fps` | `0` (default) | In-between frames need 120 eye pairs a second, which made things worse on the Frame. |
+| `[vr] frame_interpolation_fps` | `0` (default) | `1` draws a new picture for every refresh, 120 a second instead of 60, so the track moves more smoothly. It shows the scene one game frame (17 ms) later and can show glitches on fast-changing objects. The Frame keeps up at a `render_scale` of `0.8` or in window mode; at `1.0` it misses about one in ten. Not yet tried by anyone wearing the headset. |
 | `[vr] adaptive_resolution` | `false` (default) | Experimental and not yet tried in a race on the Frame. When on, races drop to as little as 70% of `render_scale` while frames fall behind 60 FPS, and climb back once they keep up. |
+| `[vr] passthrough` | `false` (default) | `true` shows your room around the menu screen and the immersive window. Races in the full view never show it. |
 | `[video] resolution_multiplier` | `2` | The game's own frame, which the eyes are made from. 4x is far too heavy for the Frame's GPU. |
 
-In SteamVR's own video settings for the game, set the **refresh rate to 120 Hz** and the **resolution per
-eye to 2160**. Unless told otherwise SteamVR starts games at 72 Hz and 1728x1728, and at 72 Hz the game's
-60 frames a second cannot be shown evenly. Motion Smoothing makes no difference to this game.
+The game should run at a **refresh rate of 120 Hz** and a **resolution per eye of 2160** in SteamVR's own
+video settings. The installer sets both the first time and never changes a value you chose. If the game is not
+in Steam yet when the installer runs, set them yourself: SteamVR otherwise starts it at 72 Hz and 1728x1728,
+and at 72 Hz the game's 60 frames a second cannot be shown evenly. Motion Smoothing makes no difference to this game.
 
 ## Controls
 
@@ -234,7 +236,8 @@ The Frame's controllers have their own bindings, so the left D-pad works:
   the right controller's X, Y and Menu buttons.
 - **Foveation follows the right eye less well** than the left. Eyes converging on near things (the
   HUD screen, the cockpit) are not yet corrected for.
-- **VR frame interpolation** is not recommended on the Frame.
+- **VR frame interpolation** keeps up only at a `render_scale` of `0.8` or less, or in window mode, and has not
+  been judged in the headset yet.
 - **The Quest app's Steam Frame version** shows no picture in the Frame's Android layer (see
   [How it works](#how-it-works)). Use this native build.
 

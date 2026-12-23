@@ -99,6 +99,22 @@ class FrameInstallerTests(unittest.TestCase):
             config = Path(home) / '.local/share/WiiCompiled/Config.toml'
             self.assertEqual('/new disc', tomllib.loads(config.read_text())['paths']['dvd_root'])
 
+    def test_steamvr_defaults_fill_in_only_what_the_player_left_unset(self):
+        function = 'steamvr_defaults() {' + TEXT.split('steamvr_defaults() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+        with tempfile.TemporaryDirectory() as home:
+            shortcuts = Path(home) / '.steam/steam/userdata/1/config/shortcuts.vdf'
+            shortcuts.parent.mkdir(parents=True)
+            shortcuts.write_bytes(b''.join(b'\x02appid\x00' + app.to_bytes(4, 'little') + b'\x01AppName\x00' + name + b'\x00'
+                                           for app, name in ((4000000010, b'WiiCompiled'), (7, b'Other'))))
+            vrcmd, log = Path(home) / 'vrcmd', Path(home) / 'log'
+            vrcmd.write_text(f'#!/bin/bash\ncase "$*" in\n"--settings-int steam.app.4000000010.preferredRefreshRate") echo x=90 ;;\n'
+                             f'--set-*) echo "$*" >> "{log}" ;;\nesac\n')
+            vrcmd.chmod(0o755)
+            result = subprocess.run(['bash', '-s', '--', 'WiiCompiled'], input='set -euo pipefail\npgrep() { :; }\n' + function + 'steamvr_defaults "$@"\n',
+                                    capture_output=True, text=True, env={**os.environ, 'HOME': home, 'STEAMVR_BIN': home})
+            self.assertEqual((0, 'set\n'), (result.returncode, result.stdout), result.stderr)
+            self.assertEqual('--set-settings-int steam.app.4000000010.resolutionOverride 2160\n', log.read_text())
+
     def test_only_frame_releases_are_offered(self):
         function = 'newest_release() {' + TEXT.split('newest_release() {', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
         reply = '"tag_name": "v9.0.0",\n"tag_name": "frame-beta-5",\n"tag_name": "frame-beta-4",'

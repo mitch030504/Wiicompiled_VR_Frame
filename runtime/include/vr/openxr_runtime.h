@@ -243,6 +243,9 @@ public:
     uint64_t InteractionProfileSerial() const { return m_interaction_profile_serial; }
     XrReferenceSpaceType AppSpaceType() const { return m_app_space_type; }
     XrEnvironmentBlendMode EnvironmentBlendMode() const { return m_blend_mode; }
+    // Blends the layers of the frames ended from now on over the room (ALPHA_BLEND), or not.
+    // Does nothing on a runtime that offers no such mode.
+    void SetRoomVisible(bool visible);
 
     const OpenXRConfig& Config() const { return m_config; }
     const OpenXRRuntimeInfo& RuntimeInfo() const { return m_runtime_info; }

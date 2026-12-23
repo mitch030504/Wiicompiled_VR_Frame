@@ -124,17 +124,6 @@ using GraphicsBackend = OpenXRWindowsVulkanBackend;
 inline constexpr const char* kGraphicsBackendName = "Vulkan";
 #endif
 
-// Whether the immersive window's eyes can be aimed through the window, so that only the window is
-// rendered: the backend has to show just the part of each eye image they fill. The Quest's shared
-// buffers and projection layer do, as does the Vision Pro's provider (the projection view's
-// imageRect is honoured); the PC backends copy whole eyes, so there the window's eyes stay full
-// size and are only masked.
-#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
-inline constexpr bool kWindowShapedEyesSupported = true;
-#else
-inline constexpr bool kWindowShapedEyesSupported = false;
-#endif
-
 // Whether the immersive eyes can be rendered smaller than their swapchain images for
 // [vr] adaptive_resolution: the backend copies them into a corner of the image and its projection
 // layer shows that corner. The Vulkan backends do; the PC's D3D12 one copies whole eyes.
@@ -143,6 +132,10 @@ inline constexpr bool kScaledEyesSupported = false;
 #else
 inline constexpr bool kScaledEyesSupported = true;
 #endif
+// Whether the immersive window's eyes can be aimed through the window, so that only the window is
+// rendered. It needs the same of the backend; elsewhere the window's eyes stay full size and are
+// only masked.
+inline constexpr bool kWindowShapedEyesSupported = kScaledEyesSupported;
 // Whether something else shows the game while the session is not running. The Vision Pro's app
 // window does (menus and Flat Screen races are drawn there, and an immersive race falls back to it
 // when its space closes), so a session stop must not stall the game on the pipeline-cache store;
@@ -1730,7 +1723,7 @@ private:
     // at the image's edge. The frame's views carry this pose and field of view to the projection
     // layer, which the compositor reprojects like any other. False, with nothing changed, when the
     // window cannot be placed or an eye is not in front of it.
-    bool AimEyesThroughWindow(OpenXRBackendFrame& frame, const MkwVRPolicySnapshot& policy) const noexcept {
+    bool AimEyesThroughWindow(OpenXRBackendFrame& frame, const MkwVRPolicySnapshot& policy) noexcept {
         const float distance = policy.config.hud_distance_meters;
         const float half_width = 0.5f * policy.config.hud_width_meters;
         XrPosef window{};
@@ -1747,12 +1740,13 @@ private:
             Conjugate(Normalize({window.orientation.x, window.orientation.y, window.orientation.z, window.orientation.w}));
         constexpr uint32_t kBorder = 2;
         std::array<XrFovf, kOpenXREyeCount> fov{};
-        std::array<uint32_t, kOpenXREyeCount> width{};
-        std::array<uint32_t, kOpenXREyeCount> height{};
+        std::array<std::array<float, 3>, kOpenXREyeCount> eye_at{};
+        uint32_t width = 0;
+        uint32_t height = 0;
         for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
             const XrView& view = frame.xr_frame.views[eye];
             // The eye in the window's frame, whose +Z faces the viewer.
-            const std::array<float, 3> at = Rotate(
+            const std::array<float, 3>& at = eye_at[eye] = Rotate(
                 to_window, {view.pose.position.x - window.position.x, view.pose.position.y - window.position.y,
                             view.pose.position.z - window.position.z});
             const float located_x = std::tan(view.fov.angleRight) - std::tan(view.fov.angleLeft);
@@ -1768,15 +1762,25 @@ private:
                 return std::clamp<uint32_t>(static_cast<uint32_t>(std::max(content, 1.0f)) + 2 * kBorder, 2 * kBorder + 1,
                                             full);
             };
-            width[eye] = pixels(frame.render_width[eye], located_x, half_width);
-            height[eye] = pixels(frame.render_height[eye], located_y, half_height);
+            // One size for both eyes, which drawing them in one pass needs.
+            width = std::max(width, pixels(frame.render_width[eye], located_x, half_width));
+            height = std::max(height, pixels(frame.render_height[eye], located_y, half_height));
+        }
+        // SteamVR on the Steam Frame shifts the eyes' fields of view a little several times a second.
+        width = std::min(OpenXRSteadySize(window_eye_size_.width, width),
+                         std::min(frame.render_width[0], frame.render_width[1]));
+        height = std::min(OpenXRSteadySize(window_eye_size_.height, height),
+                          std::min(frame.render_height[0], frame.render_height[1]));
+        window_eye_size_ = {width, height};
+        for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+            const std::array<float, 3>& at = eye_at[eye];
             // This frame's frustum: the window's edges seen from where the eye is, widened by the border.
             const float left = (-half_width - at[0]) / at[2];
             const float right = (half_width - at[0]) / at[2];
             const float down = (-half_height - at[1]) / at[2];
             const float up = (half_height - at[1]) / at[2];
-            const float border_x = (right - left) * kBorder / static_cast<float>(width[eye] - 2 * kBorder);
-            const float border_y = (up - down) * kBorder / static_cast<float>(height[eye] - 2 * kBorder);
+            const float border_x = (right - left) * kBorder / static_cast<float>(width - 2 * kBorder);
+            const float border_y = (up - down) * kBorder / static_cast<float>(height - 2 * kBorder);
             fov[eye].angleLeft = std::atan(left - border_x);
             fov[eye].angleRight = std::atan(right + border_x);
             fov[eye].angleUp = std::atan(up + border_y);
@@ -1785,8 +1789,8 @@ private:
         for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
             frame.xr_frame.views[eye].pose.orientation = window.orientation;
             frame.xr_frame.views[eye].fov = fov[eye];
-            frame.render_width[eye] = width[eye];
-            frame.render_height[eye] = height[eye];
+            frame.render_width[eye] = width;
+            frame.render_height[eye] = height;
         }
         return true;
     }
@@ -2238,6 +2242,7 @@ private:
     uint32_t timing_submissions_ = 0;
     RetracePhaseLock retrace_lock_; // pacing thread only
     eye_gaze::BlinkHold blink_hold_; // pacing thread only
+    OpenXREyeSize window_eye_size_{}; // the immersive window's eyes, last frame
     std::optional<bool> shared_eye_pass_; // set before the pacing thread starts, then its own
     std::atomic<int64_t> retrace_nudge_{0};
     // [vr] adaptive_resolution: measured on the pacing thread, read where eyes are published.

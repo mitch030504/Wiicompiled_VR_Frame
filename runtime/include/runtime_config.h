@@ -2325,13 +2325,19 @@ inline bool SetVrRaceView(VrRaceView view) {
 
 // The room, through the headset's cameras, around the menu screen and every
 // other virtual screen, a Flat Screen race included, and around the immersive
-// window (never a fully immersive race). Only the Quest offers it
-// (XR_FB_passthrough, which SteamVR does not have); the launcher's Settings
-// page shows the same default.
-#if defined(MKW_HEADSET_STEAM_FRAME)
-inline constexpr bool kVrPassthroughDefault = false;
-#else
+// window (never a fully immersive race). The Quest shows it through
+// XR_FB_passthrough and the Vision Pro through its mixed space, both by default
+// (the launcher's Settings page shows the same default); the native Steam Frame
+// build through SteamVR's ALPHA_BLEND mode, off unless asked for. Other builds
+// have no setting for it.
+#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+#define MKW_VR_PASSTHROUGH_SETTING 1
 inline constexpr bool kVrPassthroughDefault = true;
+#else
+#if defined(MKW_HEADSET_STEAM_FRAME) && !defined(__ANDROID__)
+#define MKW_VR_PASSTHROUGH_SETTING 1
+#endif
+inline constexpr bool kVrPassthroughDefault = false;
 #endif
 
 inline bool VrPassthrough(bool fallback = kVrPassthroughDefault) {

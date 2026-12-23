@@ -240,7 +240,7 @@ Settings > VR, and turning it on or off mid-race switches on the next frame thro
 the presentation policy's safety generation.
 `immersive_window` (default off) is the third race view, between the two: the race keeps its
 immersive stereo view, head tracking and all, but is seen only through a window, with the room
-around it on the Quest; see [The immersive window](#the-immersive-window). `flat_screen` wins when
+around it on the Quest, and on the Steam Frame with `passthrough`; see [The immersive window](#the-immersive-window). `flat_screen` wins when
 both are set. The settings present the three as one choice, **Race view**: Immersive, Immersive
 window or Flat screen.
 `flat_race_intro` (default on) shows each race's intro, the course preview (`RaceManager`'s stage
@@ -249,15 +249,17 @@ window) at the countdown, on the same frame the default camera takes over (see *
 below). Off, the intro is shown as the race view shows the race, as before. It is live, as
 **F10 → VR → Race intro** (Immersive or Flat screen, greyed out when the race view is Flat screen,
 which keeps the intro on the screen anyway) and the Quest launcher's *Race intro*, mid-intro too.
-`passthrough` (Quest only, default on) shows the room through the headset's cameras around the
-menu screen and every other virtual screen, instead of black: an `XR_FB_passthrough`
+`passthrough` (default on for the Quest, off for the native Steam Frame build) shows the room through the headset's cameras around the
+menu screen and every other virtual screen, instead of black. On the Steam Frame the frames are ended
+with SteamVR's `ALPHA_BLEND` mode while the room is wanted (`OpenXRRuntime::SetRoomVisible`). On the
+Quest it is an `XR_FB_passthrough`
 reconstruction layer submitted under the screen's quad, as PPSSPP VR does, with the blend mode
 left `OPAQUE`. A fully immersive race never shows it, and the cameras are paused for the race; a
 race in `flat_screen` is a virtual screen like the menus, so the room shows around it too, and so it
 does around the immersive window. It is
 live, from the headset panel's VR tab or the launcher's Settings page. The app declares
 `com.oculus.feature.PASSTHROUGH`, without which Horizon OS composites nothing for that layer.
-So that the room frames the picture rather than black bands, the Quest's menu quad shows only the
+So that the room frames the picture rather than black bands, the menu quad shows only the
 part of its eye-sized image Aurora draws into (the desktop snapshot, and the in-eye settings
 panel's rectangle), at the same size per pixel, so nothing moves.
 `hand_tracking` (Quest only, default on) makes the first-person cockpit's hands follow the
@@ -1324,10 +1326,10 @@ the Quest the backend submits the passthrough layer, then the projection layer w
 `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT` (premultiplied alpha), then the settings panel.
 The flag travels with the packet, so the eyes Aurora masked and the layer that blends them always
 belong to the same frame, and switching the race view mid-race needs no safety generation:
-presentation stays `ImmersiveRace`. The PC backends keep their projection layer opaque, so the window
-is surrounded by black there.
+presentation stays `ImmersiveRace`. The Vulkan PC backend blends its projection layer the same way, over
+the room on the Steam Frame with `passthrough` on and over black otherwise; the D3D12 one keeps it opaque.
 
-**Only the window is rendered on the Quest.** Rather than render the whole eye and mask most of it,
+**Only the window is rendered, except on Windows.** Rather than render the whole eye and mask most of it,
 the pacing thread aims each eye through the window itself (`AimEyesThroughWindow` in
 `openxr_integration.cpp`): the eye keeps its position but looks square-on at the window's plane, through
 an off-axis frustum just around the window, so the image is the window. It keeps the display's pixel
@@ -1338,8 +1340,11 @@ the window is left transparent by the mask. The frame's views carry that pose an
 projection layer, whose `imageRect` is the rendered part of the swapchain image, and the compositor
 reprojects it like any other. Aurora copies the smaller eye into the corner of the shared buffer
 (`vulkan_interop.cpp`), and does not foveate these eyes: their field of view follows the head, which
-would rebuild the density map every frame, and they are small already. The PC backends copy whole eyes
-into the swapchain, so there the window's eyes stay full size and masked.
+would rebuild the density map every frame, and they are small already. Both eyes get one size, which
+drawing them in one pass needs, and it ignores changes under 2%: SteamVR on the Steam Frame shifts the
+eyes' fields of view a little several times a second. On Windows the window's eyes stay full size and
+masked. On the Steam Frame at 2160x2160 the window's eyes are 943x528 and took the GPU 5.9 ms a frame,
+against 9.7 ms for the whole view in the same build.
 
 Measured on a Quest 3 with a Retro Rewind race paused (the same 439 draw calls every frame,
 `render_scale` 1.0, 60 FPS throughout), switching the race view from the headset panel:
@@ -1877,7 +1882,7 @@ ends, including mid-frame flushes, so live setting changes cannot invalidate pen
   PC or the Quest, and the body's CPU cost on the Quest is not yet measured.
 - The headset settings panel has no laser beam, only the cursor on the panel itself, and text fields
   cannot be typed into without a keyboard.
-- On the PC the immersive window renders the whole eye and only masks it, so it costs what a fully
+- On Windows the immersive window renders the whole eye and only masks it, so it costs what a fully
   immersive race costs. Hands and a separate VR wheel are seen only through the window.
 - The desktop window remains available as a mirror/fallback.
 

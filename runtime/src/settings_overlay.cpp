@@ -175,9 +175,8 @@ constexpr std::array<const char*, 3> kVrRaceViewLabels{"Immersive", "Immersive w
 // Race intro: index 1 is [vr] flat_race_intro.
 int g_vrRaceIntroView = RuntimeConfigFile::VrFlatRaceIntro() ? 1 : 0;
 constexpr std::array<const char*, 2> kVrRaceIntroLabels{"Immersive", "Flat screen"};
-#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
-// Headsets that show the room: the Quest through XR_FB_passthrough, the Vision Pro through a
-// mixed-immersion space (the provider blends the layers over the surroundings).
+#if defined(MKW_VR_PASSTHROUGH_SETTING)
+// Headsets that show the room (runtime_config.h's kVrPassthroughDefault).
 bool g_vrPassthrough = RuntimeConfigFile::VrPassthrough();
 #endif
 #if defined(MKW_VR_STANDALONE) || defined(MKW_PLATFORM_VISIONOS)
@@ -1731,7 +1730,7 @@ void ResetVrSettings() {
     g_vrRaceView = static_cast<int>(RuntimeConfigFile::GetVrRaceView());
     g_vrFlatScreen = g_vrRaceView == static_cast<int>(RuntimeConfigFile::VrRaceView::FlatScreen);
     g_vrRaceIntroView = RuntimeConfigFile::VrFlatRaceIntro() ? 1 : 0;
-#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+#if defined(MKW_VR_PASSTHROUGH_SETTING)
     g_vrPassthrough = RuntimeConfigFile::VrPassthrough();
 #endif
 #if defined(MKW_VR_STANDALONE) || defined(MKW_PLATFORM_VISIONOS)
@@ -1781,7 +1780,7 @@ void ResetVrSettings() {
     mkw::vr::OpenXRSetImmersiveWindow(view == RuntimeConfigFile::VrRaceView::ImmersiveWindow);
     mkw::vr::MkwVRPolicySetRaceIntroOnScreen(g_vrRaceIntroView == 1);
     mkw::vr::OpenXRSetRenderScale(RuntimeConfigFile::VrRenderScale());
-#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+#if defined(MKW_VR_PASSTHROUGH_SETTING)
     mkw::vr::OpenXRSetPassthrough(g_vrPassthrough);
 #endif
 #if defined(MKW_VR_STANDALONE)
@@ -1880,7 +1879,7 @@ void DrawVrSettings() {
                                 eyes.scaled_height, g_vrRenderScalePercent);
         }
     }
-#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+#if defined(MKW_VR_PASSTHROUGH_SETTING)
     if (ImGui::Checkbox("Passthrough around the menu screen", &g_vrPassthrough)) {
         mkw::vr::OpenXRSetPassthrough(g_vrPassthrough);
         RuntimeConfigFile::SetVrPassthrough(g_vrPassthrough);

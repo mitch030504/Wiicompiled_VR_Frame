@@ -1065,6 +1065,43 @@ esac
 register_game "$game_id" "$work_dir/out"
 if (( retro_rewind )); then register_game RetroRewind "$work_dir/out-retro-rewind"; fi
 
+# SteamVR starts a game at 72 Hz and 1728 per eye unless its video settings for that game say otherwise,
+# and at 72 Hz the game's 60 frames a second cannot be shown evenly. It reads no vrpreferences.json for a
+# non-Steam game, so its own tool fills in what the player has not chosen. Never changes a chosen value.
+steamvr_defaults() {
+    # steamvr_defaults ID: prints "set", or nothing when there was nothing to do or no way to do it.
+    local bin=${STEAMVR_BIN:-/opt/steamvr/bin/linuxarm64} app setting key
+    [[ -x "$bin/vrcmd" ]] && pgrep -x vrserver >/dev/null || return 0
+    export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" LD_LIBRARY_PATH="$bin"
+    for app in $(python3 - "$1" <<'SHORTCUTS_PY'
+import re, struct, sys, time
+from pathlib import Path
+name = sys.argv[1].encode()
+for attempt in range(5):  # Steam writes the file a moment after it takes the shortcut
+    found = set()
+    for path in (Path.home() / '.steam/steam/userdata').glob('*/config/shortcuts.vdf'):
+        for app, title in re.findall(rb'\x02appid\x00(.{4})\x01appname\x00([^\x00]*)\x00', path.read_bytes(), re.S | re.I):
+            if title == name:
+                found.add(struct.unpack('<I', app)[0])
+    if found:
+        break
+    time.sleep(1)
+print(*sorted(found))
+SHORTCUTS_PY
+    ); do
+        for setting in preferredRefreshRate=120 resolutionOverride=2160; do
+            key="steam.app.$app.${setting%=*}"
+            [[ -z "$(timeout 8 "$bin/vrcmd" --settings-int "$key" </dev/null 2>/dev/null)" ]] || continue
+            timeout 8 "$bin/vrcmd" --set-settings-int "$key" "${setting#*=}" </dev/null >/dev/null 2>&1 && echo set
+        done
+    done
+}
+for id in "$game_id" $( (( retro_rewind )) && echo RetroRewind ); do
+    if [[ -n "$({ declare -f steamvr_defaults; printf '%s\n' 'steamvr_defaults "$@"'; } | on_frame "$id" || true)" ]]; then
+        note "SteamVR will run $id at 120 Hz and 2160 per eye (change it in SteamVR's video settings)"
+    fi
+done
+
 # ---------------------------------------------------------------------------------------------
 # Updating from inside the game. Only an install on the Frame itself can do it, since that is the
 # only one with the build here; installed from a PC, the game's Updates tab says to update there.
