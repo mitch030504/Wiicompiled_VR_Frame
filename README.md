@@ -202,9 +202,10 @@ on the Frame. Quit the game before editing the file, since the game saves its se
 | `[vr] adaptive_resolution` | `false` (default) | Experimental and not yet tried in a race on the Frame. When on, races drop to as little as 70% of `render_scale` while frames fall behind 60 FPS, and climb back once they keep up. |
 | `[video] resolution_multiplier` | `2` | The game's own frame, which the eyes are made from. 4x is far too heavy for the Frame's GPU. |
 
-In SteamVR's own video settings for the game, set the **refresh rate to 120 Hz** and the **resolution per
-eye to 2160**. Unless told otherwise SteamVR starts games at 72 Hz and 1728x1728, and at 72 Hz the game's
-60 frames a second cannot be shown evenly. Motion Smoothing makes no difference to this game.
+The game should run at a **refresh rate of 120 Hz** and a **resolution per eye of 2160** in SteamVR's own
+video settings. The installer sets both the first time and never changes a value you chose. If the game is not
+in Steam yet when the installer runs, set them yourself: SteamVR otherwise starts it at 72 Hz and 1728x1728,
+and at 72 Hz the game's 60 frames a second cannot be shown evenly. Motion Smoothing makes no difference to this game.
 
 ## Controls
 
