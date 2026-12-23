@@ -22,7 +22,7 @@ namespace mkw::vr {
 namespace {
 
 // Observer targets by PAL identity; MkwVRObserveTranslatedFunctionEntry receives the running
-// region's address. Only projects/mkwii/recomp.yml (PAL) declares the observers today.
+// region's address. Each projects/*/recomp.yml declares them under entry_observer.
 const uint32_t kRaceSceneOnEnter = MKW_GADDR(80553C50);
 const uint32_t kRaceSceneOnExit = MKW_GADDR(805549B0);
 const uint32_t kRaceCameraUpdate = MKW_GADDR(805A21D0);

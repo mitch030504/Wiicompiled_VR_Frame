@@ -11,6 +11,22 @@ namespace Translator.Tests;
 
 public sealed class RegionalRetroRewindTests
 {
+    // Without its entry observers a region's build never leaves the headset's virtual screen.
+    [Theory]
+    [InlineData("mkwii")]
+    [InlineData("mkwii-ntsc-u")]
+    [InlineData("mkwii-ntsc-j")]
+    public void EveryRegionObservesTheSameRaceFunctions(string directory)
+    {
+        var project = Path.Combine(ProjectPathsForTests.FindRepositoryRoot(), "projects", directory);
+        var functions = File.ReadLines(Path.Combine(project, "MAP.txt")).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var observers = Regex.Matches(File.ReadAllText(Path.Combine(project, "recomp.yml")),
+            @"(?m)^      - 0x([0-9A-F]{8}) # (\S+)\r?$").Select(match => (match.Groups[1].Value, match.Groups[2].Value)).ToList();
+        Assert.Equal(["RaceScene::OnEnter", "RaceScene::OnExit", "RaceCamera::Update", "ScnMgrRace::Draw"],
+            observers.Select(observer => observer.Item2));
+        Assert.All(observers, observer => Assert.Contains($"{observer.Item1} {observer.Item2}", functions));
+    }
+
     [Theory]
     [InlineData("mkwii", "RMCP01", "P", 0x800ED6E8u, 0x80601C60u, 0x4BD977A4u)]
     [InlineData("mkwii-ntsc-u", "RMCE01", "E", 0x800ED648u, 0x805DD380u, 0x4BDB7D04u)]

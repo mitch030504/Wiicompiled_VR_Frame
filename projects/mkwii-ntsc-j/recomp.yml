@@ -36,6 +36,16 @@ translation:
     path: projects/mkwii-ntsc-j/MAP.txt
   allow_unsupported_instructions: false
 
+  # The OpenXR presentation policy's entry observers, as projects/mkwii/recomp.yml declares them.
+  entry_observer:
+    header: vr/mkw_vr_instrumentation.h
+    symbol: MkwVRObserveTranslatedFunctionEntry
+    entry_points:
+      - 0x805535D0 # RaceScene::OnEnter
+      - 0x80554330 # RaceScene::OnExit
+      - 0x805A1B50 # RaceCamera::Update
+      - 0x805B1658 # ScnMgrRace::Draw
+
 runtime:
   native_registration_root: runtime/src
   native_abi_directories:
