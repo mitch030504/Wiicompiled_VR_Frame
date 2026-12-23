@@ -865,7 +865,12 @@ Launcher/local-build.sh "${products[@]}" --cc "$T/clang" --cxx "$T/clang++" --fu
 EOF
 chmod +x "$work_dir/container-build.sh"
 
-# One long-lived container, so its packages are installed once; recreated if its folders changed.
+# One long-lived container per work folder, so its packages are installed once and a second work
+# folder never takes away the container another build is using; recreated if the source folder changed.
+if "$runtime" container inspect "$container" >/dev/null 2>&1 &&
+    [[ "$("$runtime" container inspect -f '{{range .Mounts}}{{.Source}}={{.Destination}};{{end}}' "$container")" != *"$work_dir=/work;"* ]]; then
+    container="$container-$(printf '%s' "$work_dir" | cksum | cut -d' ' -f1)"
+fi
 want_mounts="$work_dir=/work;$source_dir=/src;"
 if "$runtime" container inspect "$container" >/dev/null 2>&1; then
     mounts=$("$runtime" container inspect -f '{{range .Mounts}}{{.Source}}={{.Destination}};{{end}}' "$container")
@@ -880,6 +885,15 @@ if ! "$runtime" container inspect "$container" >/dev/null 2>&1; then
 fi
 "$runtime" start "$container" >/dev/null
 note "container $container (mounts ${want_mounts//;/ })"
+
+# The pack is read while the game runs, so Retro Rewind has to be closed before its files change.
+wait_for_retro_rewind() {
+    while [[ "$(on_frame <<<'pgrep -f "devkit-game/RetroRewind/" >/dev/null && echo yes || true')" == yes ]]; do
+        note "waiting for Retro Rewind to be closed"
+        status running "Close Retro Rewind to finish the update"
+        sleep 5
+    done
+}
 
 build_progress() {
     # Passes the build's output on, and keeps the game's status file at the stage it is on and how
@@ -917,6 +931,7 @@ if (( retro_rewind )); then
         fail "the build finished without $work_dir/out-retro-rewind/RetroRewind"
     note "built $work_dir/out-retro-rewind/RetroRewind"
     if [[ "$rr_build" != "$rr_pack" ]]; then
+        if [[ "$frame" == local ]]; then wait_for_retro_rewind; fi
         rm -rf "$rr_pack.old"
         if [[ -d "$rr_pack" ]]; then mv "$rr_pack" "$rr_pack.old"; fi
         mv "$rr_build" "$rr_pack"
@@ -1006,6 +1021,7 @@ if (( retro_rewind )); then
 mkdir -p "$(dirname "$d")" && rm -rf "$d.partial"
 EOF
         copy_to_frame "$rr_pack" "$frame_pack_path.partial"
+        wait_for_retro_rewind
         on_frame "$frame_pack_path" <<'EOF'
 [[ "$1" = /* ]] && d=$1 || d="$HOME/$1"
 rm -rf "$d" && mv "$d.partial" "$d"

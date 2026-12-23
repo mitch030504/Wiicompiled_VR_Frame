@@ -59,6 +59,15 @@ class FrameInstallerTests(unittest.TestCase):
         result = subprocess.run(['bash', '-c', script, 'test', *arguments], input='printf "%s\\0" "$@"\n', capture_output=True, text=True, check=True)
         self.assertEqual('\0'.join(arguments) + '\0', result.stdout)
 
+    def test_the_pack_waits_until_retro_rewind_is_closed(self):
+        function = TEXT.split('wait_for_retro_rewind() {', 1)[1].split('\n}\n', 1)[0]
+        # Closed at the third look; every wait is one line of output and one status.
+        script = ('looks=$(mktemp); on_frame() { cat >/dev/null; echo >> "$looks"; (( $(wc -l < "$looks") < 3 )) && echo yes || true; }\n'
+                  'note() { :; }; sleep() { :; }; status() { echo "$2"; }\n'
+                  'wait_for_retro_rewind() {' + function + '\n}\nwait_for_retro_rewind; rm "$looks"')
+        result = subprocess.run(['bash', '-euc', script], capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(['Close Retro Rewind to finish the update'] * 2, result.stdout.splitlines())
+
     def test_lock_blocks_a_second_installer(self):
         locking = TEXT.split('command -v flock >/dev/null || fail', 1)[1].split('\n', 1)[1].split('command -v python3', 1)[0]
         setup = 'work_dir=$1; fail() { echo "$*" >&2; exit 1; }\n'
