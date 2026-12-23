@@ -21,8 +21,8 @@ and drawn through SteamVR.
 
 > [!WARNING]
 > **Beta.** It plays on the Steam Frame at the panels' full 2160x2160 per eye, at 120 Hz, with the
-> Frame's controllers and foveation that follows your eyes. Some images still double in races and
-> on the HUD (see [Known issues](#known-issues)).
+> Frame's controllers and foveation that follows your eyes. Images doubled in races and on the HUD in
+> earlier betas; whether that is gone still has to be confirmed (see [Known issues](#known-issues)).
 
 **Contents:** [Quick start](#quick-start) · [Updating](#updating) ·
 [Recommended settings](#recommended-settings) · [Controls](#controls) ·
@@ -195,8 +195,8 @@ on the Frame. Quit the game before editing the file, since the game saves its se
 
 | Setting | Value | Why |
 | --- | --- | --- |
-| `[vr] render_scale` | `1.25` | 1.25 times SteamVR's recommended 1728x1728 is the panels' native 2160x2160, which the Frame renders in 9 to 11 ms a frame with medium foveation. |
-| `[vr] foveation` | `medium` (default) | `off` shades every pixel and costs the most. See [Known issues](#known-issues) if images double. |
+| `[vr] render_scale` | `1.0` | SteamVR's recommended size, which was the panels' own 2160x2160 in December 2026 and takes 8 to 10 ms of GPU time a frame. The default, `0.8`, takes 1 to 2 ms less. The log's `Stereo eye replay targets` line shows the size you get; use `1.25` if it says 1728x1728 at `1.0`. |
+| `[vr] foveation` | `medium` (default) | `off` shades every pixel, at 1 to 2 ms more a frame. Restart the game after switching it on or off. See [Known issues](#known-issues) if images double. |
 | `[vr] repeat_frames` | `true` (default) | Without it SteamVR halves the game's rate and fills in refreshes itself. |
 | `[vr] frame_interpolation_fps` | `0` (default) | In-between frames need 120 eye pairs a second, which made things worse on the Frame. |
 | `[vr] adaptive_resolution` | `false` (default) | Experimental and not yet tried in a race on the Frame. When on, races drop to as little as 70% of `render_scale` while frames fall behind 60 FPS, and climb back once they keep up. |
@@ -224,10 +224,12 @@ The Frame's controllers have their own bindings, so the left D-pad works:
 
 ## Known issues
 
-- **Doubled images** in races and on the HUD, worst while racing and sometimes in one eye only.
-  Foveation is the main suspect: the Frame's graphics driver draws the outer areas at lower
-  resolution and scales them up, and each eye's foveation follows its own gaze. Try foveation
-  **Off** if it bothers you, and report whether it helped.
+- **Doubled images** in races and on the HUD, sometimes in one eye only. frame-beta-5 fixes two likely
+  causes, eyes shown before they were finished and frames shown for an uneven number of refreshes,
+  but nobody has confirmed the result in the headset yet. If you still see it, try foveation **Off**,
+  restart the game, and report whether it helped.
+- **Untested so far:** American and Japanese discs, voice chat with other players on the Frame, and
+  the right controller's X, Y and Menu buttons.
 - **Foveation follows the right eye less well** than the left. Eyes converging on near things (the
   HUD screen, the cockpit) are not yet corrected for.
 - **VR frame interpolation** is not recommended on the Frame.
