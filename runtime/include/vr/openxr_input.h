@@ -134,6 +134,7 @@ public:
     // Eye-tracked foveation: the gaze pose's orientation in the app space, as the last Sync located
     // it for the frame's display time. False while there is no tracked gaze (no eye tracker, a
     // blink, or the runtime not offering XR_EXT_eye_gaze_interaction).
+    bool GazeOffered() const noexcept { return m_gaze_pose != XR_NULL_HANDLE; }
     bool EyeGaze(XrQuaternionf* orientation) const noexcept {
         if (m_gaze_valid && orientation != nullptr) {
             *orientation = m_gaze_orientation;

@@ -82,6 +82,14 @@ int main() {
     Check(!hold.Update({}, 1'001 + BlinkHold::kHoldNanos)[0].valid, "a lost gaze is given up");
     Check(!hold.Update({}, 1'002 + BlinkHold::kHoldNanos)[1].valid, "and stays given up");
 
+    // Multiview's one pass cannot follow the gaze, so it gives way only when there is one to follow.
+    using mkw::vr::eye_gaze::SharedEyePass;
+    Check(!SharedEyePass(true, true, true, true), "gaze foveation draws the eyes apart");
+    Check(SharedEyePass(true, false, true, true), "no eye tracker keeps multiview");
+    Check(SharedEyePass(true, true, false, true), "fixed foveation keeps multiview");
+    Check(SharedEyePass(true, true, true, false), "no foveation keeps multiview");
+    Check(!SharedEyePass(false, false, false, false), "multiview off stays off");
+
     std::printf("vr_eye_gaze_tests: all checks passed\n");
     return 0;
 }

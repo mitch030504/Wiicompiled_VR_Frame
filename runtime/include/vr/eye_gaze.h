@@ -80,4 +80,10 @@ private:
     int64_t last_time_ = 0;
 };
 
+// Whether both eyes may share one render pass ([vr] multiview). Its density map is fixed, so eyes
+// foveated around the gaze are drawn one after the other.
+inline constexpr bool SharedEyePass(bool multiview, bool gaze_offered, bool eye_tracked, bool foveated) noexcept {
+    return multiview && !(gaze_offered && eye_tracked && foveated);
+}
+
 } // namespace mkw::vr::eye_gaze
