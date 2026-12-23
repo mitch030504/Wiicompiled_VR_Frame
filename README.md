@@ -195,14 +195,16 @@ on the Frame. Quit the game before editing the file, since the game saves its se
 
 | Setting | Value | Why |
 | --- | --- | --- |
-| `[vr] render_scale` | `1.0` | SteamVR's recommended size, which was the panels' own 2160x2160 in December 2026 and takes 8 to 10 ms of GPU time a frame. The default, `0.8`, takes 1 to 2 ms less. The log's `Stereo eye replay targets` line shows the size you get; use `1.25` if it says 1728x1728 at `1.0`. |
+| `[vr] render_scale` | `1.0` | The full size SteamVR asks for. With SteamVR's resolution at 2160 (below) that is the panels' own 2160x2160, at 8 to 10 ms of GPU time a frame. The default, `0.8`, takes 1 to 2 ms less. The log's `Stereo eye replay targets` line shows the size you get. |
 | `[vr] foveation` | `medium` (default) | `off` shades every pixel, at 1 to 2 ms more a frame. Restart the game after switching it on or off. See [Known issues](#known-issues) if images double. |
 | `[vr] repeat_frames` | `true` (default) | Without it SteamVR halves the game's rate and fills in refreshes itself. |
 | `[vr] frame_interpolation_fps` | `0` (default) | In-between frames need 120 eye pairs a second, which made things worse on the Frame. |
 | `[vr] adaptive_resolution` | `false` (default) | Experimental and not yet tried in a race on the Frame. When on, races drop to as little as 70% of `render_scale` while frames fall behind 60 FPS, and climb back once they keep up. |
 | `[video] resolution_multiplier` | `2` | The game's own frame, which the eyes are made from. 4x is far too heavy for the Frame's GPU. |
 
-Keep SteamVR at 120 Hz. Motion Smoothing makes no difference to this game.
+In SteamVR's own video settings for the game, set the **refresh rate to 120 Hz** and the **resolution per
+eye to 2160**. Unless told otherwise SteamVR starts games at 72 Hz and 1728x1728, and at 72 Hz the game's
+60 frames a second cannot be shown evenly. Motion Smoothing makes no difference to this game.
 
 ## Controls
 
@@ -447,7 +449,8 @@ Copying under a new name and moving it into place works even while the game is o
   (`aurora-main/lib/gfx/foveation.hpp`), keeping up to 128 per eye. Each map has its own memory
   block, since sharing blocks crashed the game when a race restarted.
 - **Both eyes in one pass.** With `[vr] multiview` (on by default) a race frame is recorded once and
-  drawn into both eyes together.
+  drawn into both eyes together. While foveation follows your eyes they are drawn one after the other,
+  which takes the GPU about as long.
 - **Eyes shown only when finished.** Each eye goes to SteamVR once the GPU has completed it, checked
   with a fence; before, it was handed over as soon as the work was queued. The game starts on the
   next frame meanwhile.
