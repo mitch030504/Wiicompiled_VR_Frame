@@ -26,6 +26,9 @@
 #if !defined(_WIN32)
 #include <unistd.h>
 #endif
+#if defined(MKW_HEADSET_STEAM_FRAME) && defined(__linux__) && !defined(__ANDROID__)
+#include <sched.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -1525,6 +1528,27 @@ static void TerminateHandler() {
     std::_Exit(EXIT_FAILURE);
 }
 
+#if defined(MKW_HEADSET_STEAM_FRAME) && defined(__linux__) && !defined(__ANDROID__)
+// SteamOS on the Frame starts programs on cores 0-4 (CPUAffinity in /etc/systemd/user.conf), where
+// head tracking runs at real-time priority and two cores are a quarter as fast. Cores 5-7, the
+// fastest among them, are left to whoever asks. Threads started later inherit this. Any other mask
+// was chosen on purpose (taskset) and stays.
+void UseFastCores() {
+    cpu_set_t inherited, standard, fast;
+    CPU_ZERO(&standard);
+    CPU_ZERO(&fast);
+    for (int core = 0; core < 8; ++core) {
+        CPU_SET(core, core < 5 ? &standard : &fast);
+    }
+    if (sched_getaffinity(0, sizeof(inherited), &inherited) != 0 || !CPU_EQUAL(&inherited, &standard)) {
+        return;
+    }
+    if (sched_setaffinity(0, sizeof(fast), &fast) == 0) {
+        RT_LOG(RT_TAG_RUNTIME) << "Running on the Steam Frame's fast cores (5-7)" << std::endl;
+    }
+}
+#endif
+
 // Runtime entry point: loads the configuration, brings up aurora and runs the game.
 int RuntimeMain(int argc, char** argv) {
     // Must run before the transcript duplicates stdout/stderr: it decides what
@@ -1538,6 +1562,9 @@ int RuntimeMain(int argc, char** argv) {
     InstallPosixMemoryFaultHandler();
 #endif
     InitializeProcessTranscript(argc, argv);
+#if defined(MKW_HEADSET_STEAM_FRAME) && defined(__linux__) && !defined(__ANDROID__)
+    UseFastCores();
+#endif
     std::signal(SIGABRT, AbortSignalHandler);
     // Install exit/terminate handlers to ensure we get crash info
     std::atexit(AtExitHandler);

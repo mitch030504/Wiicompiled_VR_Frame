@@ -428,6 +428,9 @@ Copying under a new name and moving it into place works even while the game is o
   which is why the patched Dawn is built once on your machine (`Launcher/build-dawn-linux.sh`).
 - **Headset only.** The game draws no desktop window, and is compiled for the Frame's Cortex-X4
   cores (`-mcpu=cortex-x4`).
+- **The fast cores.** SteamOS starts programs on the five cores it shares with head tracking. The
+  game moves itself to the other three (5-7), the fastest one included. In a CPU-driven race that
+  took the frames held for exactly two refreshes from 74 % to 99 %.
 - **Tuned for ARM64.** The Frame's kernel uses 4 KiB memory pages, so the Steam Frame build skips
   the page-size check on every translated memory access; it checks once at startup and refuses to
   start if the size is ever different. Audio mixing uses NEON.
