@@ -25,15 +25,15 @@ public sealed class LinuxDiscExtractionTests
                 File.WriteAllText(Path.Combine(root, own), "x");
             }
             var record = new ProductInstallRecord { InstallDirectory = root };
-            Program.RemoveInstalledFiles(record);
+            WiiCompiled.Setup.Linux.Program.RemoveInstalledFiles(record);
             Assert.True(File.Exists(Path.Combine(root, "WiiCompiled")));
 
             record.ExecutableName = "WiiCompiled";
-            Program.RemoveInstalledFiles(record);
+            WiiCompiled.Setup.Linux.Program.RemoveInstalledFiles(record);
             Assert.Equal([Path.Combine(root, "photos")], Directory.GetFileSystemEntries(root));
 
             Directory.Delete(Path.Combine(root, "photos"), recursive: true);
-            Program.RemoveInstalledFiles(record);
+            WiiCompiled.Setup.Linux.Program.RemoveInstalledFiles(record);
             Assert.False(Directory.Exists(root));
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
