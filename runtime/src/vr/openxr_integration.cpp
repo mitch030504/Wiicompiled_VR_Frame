@@ -1559,23 +1559,26 @@ private:
     }
 
     // Eye-tracked foveation: where the eyes look, in each eye's own view (the views may be canted),
-    // from the gaze the input located for this packet's display time. Without a tracked gaze, or
+    // from the gaze the input located for this packet's display time, held through blinks. Without one, or
     // with the setting off, Aurora centres foveation on each eye's forward direction.
-    void BuildEyeGaze(const OpenXRBackendFrame& source, AuroraStereoFrame& destination) const noexcept {
-        XrQuaternionf gaze{};
-        if (input_ == nullptr || !RuntimeConfigFile::VrEyeTrackedFoveation() || !input_->EyeGaze(&gaze)) {
+    void BuildEyeGaze(const OpenXRBackendFrame& source, AuroraStereoFrame& destination) noexcept {
+        if (input_ == nullptr || !RuntimeConfigFile::VrEyeTrackedFoveation()) {
             return;
         }
-        bool valid = true;
-        for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
-            const XrQuaternionf& view = source.xr_frame.views[eye].pose.orientation;
-            const eye_gaze::Tangents seen =
-                eye_gaze::InEye({gaze.x, gaze.y, gaze.z, gaze.w}, {view.x, view.y, view.z, view.w});
-            valid = valid && seen.valid;
-            destination.gaze[eye][0] = seen.x;
-            destination.gaze[eye][1] = seen.y;
+        XrQuaternionf gaze{};
+        std::array<eye_gaze::Tangents, kOpenXREyeCount> seen{};
+        if (input_->EyeGaze(&gaze)) {
+            for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+                const XrQuaternionf& view = source.xr_frame.views[eye].pose.orientation;
+                seen[eye] = eye_gaze::InEye({gaze.x, gaze.y, gaze.z, gaze.w}, {view.x, view.y, view.z, view.w});
+            }
         }
-        destination.gazeValid = valid;
+        seen = blink_hold_.Update(seen, source.xr_frame.predicted_display_time);
+        for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+            destination.gaze[eye][0] = seen[eye].x;
+            destination.gaze[eye][1] = seen[eye].y;
+        }
+        destination.gazeValid = seen[0].valid && seen[1].valid;
     }
 
     // The first-person cockpit's hands and separate wheel, in the seated frame
@@ -2163,6 +2166,7 @@ private:
     std::chrono::steady_clock::time_point timing_start_ = std::chrono::steady_clock::now();
     uint32_t timing_submissions_ = 0;
     RetracePhaseLock retrace_lock_; // pacing thread only
+    eye_gaze::BlinkHold blink_hold_; // pacing thread only
     std::atomic<int64_t> retrace_nudge_{0};
     // [vr] adaptive_resolution: measured on the pacing thread, read where eyes are published.
     AdaptiveResolution adaptive_resolution_;

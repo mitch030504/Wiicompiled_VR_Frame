@@ -70,6 +70,18 @@ int main() {
     CheckNear(t.y, std::tan(15.0f * kDegrees), "unnormalised quaternion");
     Check(InEye({0.0f, 0.0f, 0.0f, 0.0f}, {}).valid, "a zero quaternion reads as identity");
 
+    // A blink keeps both eyes' last points; a longer loss does not.
+    using mkw::vr::eye_gaze::BlinkHold;
+    BlinkHold hold;
+    Check(!hold.Update({}, 1)[0].valid, "no gaze yet");
+    const std::array<Tangents, 2> looking{Tangents{0.1f, 0.2f, true}, Tangents{0.3f, 0.4f, true}};
+    hold.Update(looking, 1'000);
+    const auto blinking = hold.Update({looking[0], Tangents{}}, 1'000 + BlinkHold::kHoldNanos);
+    Check(blinking[0].valid && blinking[1].valid, "a blink keeps the gaze");
+    CheckNear(blinking[1].x, 0.3f, "a blink keeps the gaze's point");
+    Check(!hold.Update({}, 1'001 + BlinkHold::kHoldNanos)[0].valid, "a lost gaze is given up");
+    Check(!hold.Update({}, 1'002 + BlinkHold::kHoldNanos)[1].valid, "and stays given up");
+
     std::printf("vr_eye_gaze_tests: all checks passed\n");
     return 0;
 }
