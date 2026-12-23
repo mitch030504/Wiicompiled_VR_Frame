@@ -23,12 +23,12 @@ public:
     // 0.24 % of a frame: too little to hear or see, 2.4 ms of phase a second.
     static constexpr int64_t kMaxNudgeNanos = 40'000;
 
-    // `since_wake`: from the runtime's last wake until the eyes were ready. `margin`: how long
-    // before a wake they have to be ready to make it. Returns how much later (or earlier, when
+    // `since_wake`: from the runtime's last wake until the eyes were ready, negative when that came
+    // first. `margin`: how long before a wake they have to be ready to make it. Returns how much later (or earlier, when
     // negative) the next retrace should come; 0 at refresh rates that are no multiple of 60 Hz.
     int64_t Observe(int64_t since_wake, int64_t period, int64_t margin) noexcept {
         const int64_t refreshes = period > 0 ? (kRetraceNanos + period / 2) / period : 0;
-        if (refreshes == 0 || since_wake < 0 ||
+        if (refreshes == 0 ||
             std::abs(refreshes * period - kRetraceNanos) > kMaxNudgeNanos / 2) {
             return last_ = 0;
         }

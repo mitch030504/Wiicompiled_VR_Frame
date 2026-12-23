@@ -10,8 +10,10 @@
 #include "vr/openxr_runtime.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace mkw::vr {
@@ -92,6 +94,16 @@ public:
     OpenXRBeginStatus BeginFrameForPacket(const OpenXRBackendFrame& packet, OpenXRBackendFrame& frame);
     OpenXRSubmissionStatus CopyRenderedEyes(const OpenXRBackendFrame& frame);
     OpenXRBeginStatus KeepAliveCycle();
+
+    // Render-first pacing without waiting for the GPU between packets (Linux). Call before
+    // PreparePacket; true when the packet may be handed over. WaitForSubmission then succeeds as soon
+    // as the eyes' commands are queued, and HandOverPacket keeps the packet until the GPU finished
+    // it, which the next compositor cycle to end after that shows. The caller has to keep the cycles
+    // coming (KeepAliveCycle), and can prepare the next packet at once.
+    bool OverlapFrames(bool requested);
+    OpenXRBeginStatus HandOverPacket(const OpenXRBackendFrame& packet);
+    // When the GPU finished the last handed-over eyes; empty until it has, and once taken.
+    std::optional<std::chrono::steady_clock::time_point> TakeEyesReadyTime();
 
     // Call on the XR owner thread after Aurora's worker is idle and before
     // aurora_shutdown(). Safe to repeat. False means a submitted Vulkan command

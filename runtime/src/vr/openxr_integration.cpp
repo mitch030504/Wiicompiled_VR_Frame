@@ -61,6 +61,7 @@
 #define XR_USE_TIMESPEC
 #include <openxr/openxr_platform.h>
 #define MKW_OPENXR_GRAPHICS_BACKEND 1
+#define MKW_OPENXR_OVERLAPPED_FRAMES 1 // OpenXRWindowsVulkanBackend::OverlapFrames
 #elif defined(MKW_PLATFORM_VISIONOS)
 // Apple Vision Pro: the private CompositorServices provider (vr/visionos) stands in for the
 // OpenXR loader and runtime; Aurora renders with Dawn's Metal backend into its IOSurfaces.
@@ -1282,8 +1283,9 @@ private:
 
     // One compositor cycle on the retained layer, with no frame left active. False on a fatal
     // backend or runtime failure (the error is recorded).
-    bool KeepAlive() {
-        const OpenXRBeginStatus status = backend_->KeepAliveCycle();
+    bool KeepAlive() { return CycleEnded(backend_->KeepAliveCycle()); }
+
+    bool CycleEnded(OpenXRBeginStatus status) {
         if (status == OpenXRBeginStatus::SessionNotRunning) {
             SetSessionActive(false);
             return true;
@@ -1303,6 +1305,13 @@ private:
     // failure; a cycle that ends without a layer returns true and the loop tries again.
     bool RenderFirstCycle(OpenXRPresentation presentation, const MkwVRPolicySnapshot& policy, bool immersive,
                           uint32_t& consecutive_skips, bool& immersive_submission_logged) {
+        const bool repeat_frames = RuntimeConfigFile::VrRepeatFrames();
+#if MKW_OPENXR_OVERLAPPED_FRAMES
+        // The GPU needs several milliseconds after the eyes' commands are queued. The next packet does
+        // not wait for that, or the game's next frame would often find none to render. The compositor
+        // cycles that show the finished eyes are the repeats below.
+        const bool overlap = backend_->OverlapFrames(repeat_frames);
+#endif
         OpenXRBackendFrame packet{};
         const OpenXRBeginStatus prepared = backend_->PreparePacket(presentation, packet);
         if (prepared == OpenXRBeginStatus::SessionNotRunning) {
@@ -1348,7 +1357,6 @@ private:
         // game's and never fills refreshes in itself. The eyes are waited for until shortly before
         // the runtime's next wake: a repeat begun earlier would spend a refresh the new eyes could
         // still have made, and hold back the next packet past the game's next frame.
-        const bool repeat_frames = RuntimeConfigFile::VrRepeatFrames();
         const auto wait_ms = [&]() -> uint32_t {
             if (!repeat_frames) return 50;
             const XrDuration period = runtime_->LastWaitFramePeriod();
@@ -1414,12 +1422,25 @@ private:
             return KeepAlive();
         }
 
+#if MKW_OPENXR_OVERLAPPED_FRAMES
+        if (overlap) {
+            UpdateFrameTiming(packet.xr_frame);
+            if (diagnostics::Enabled()) {
+                NoteFrameDiagnostics(packet, immersive);
+            }
+            diagnostics::OnSubmission(true);
+            if (!CycleEnded(backend_->HandOverPacket(packet))) {
+                return false;
+            }
+            if (const auto ready = backend_->TakeEyesReadyTime()) {
+                NudgeRetrace(*ready, std::chrono::nanoseconds::zero()); // a finished frame makes the very next wake
+            }
+            NoteEyesSubmitted(immersive, consecutive_skips, immersive_submission_logged);
+            return true;
+        }
+#endif
         if (repeat_frames) {
-            const std::chrono::nanoseconds since_wake =
-                std::chrono::steady_clock::now() - runtime_->LastWaitFrameReturn();
-            retrace_nudge_.store(retrace_lock_.Observe(since_wake.count(), runtime_->LastWaitFramePeriod(),
-                                                       std::chrono::nanoseconds(kRepeatFrameMargin).count()),
-                                 std::memory_order_relaxed);
+            NudgeRetrace(std::chrono::steady_clock::now(), kRepeatFrameMargin);
         }
 
         // The eyes are rendered: begin the compositor frame, complete the backend copy, end.
@@ -1462,6 +1483,11 @@ private:
             }
             return consecutive_skips < kMaxConsecutiveSkips;
         }
+        NoteEyesSubmitted(immersive, consecutive_skips, immersive_submission_logged);
+        return true;
+    }
+
+    void NoteEyesSubmitted(bool immersive, uint32_t& consecutive_skips, bool& immersive_submission_logged) {
         consecutive_skips = 0;
         ++timing_submissions_;
         if (immersive && !immersive_submission_logged) {
@@ -1470,7 +1496,14 @@ private:
                                       "an OpenXR projection layer"
                                    << std::endl;
         }
-        return true;
+    }
+
+    // Keeps the game's next frames ready midway between two refreshes (vr/retrace_phase_lock.h).
+    void NudgeRetrace(std::chrono::steady_clock::time_point eyes_ready, std::chrono::nanoseconds margin) {
+        const std::chrono::nanoseconds since_wake = eyes_ready - runtime_->LastWaitFrameReturn();
+        retrace_nudge_.store(retrace_lock_.Observe(since_wake.count(), runtime_->LastWaitFramePeriod(),
+                                                   margin.count()),
+                             std::memory_order_relaxed);
     }
 
     // Also aims the immersive window's eyes through the window, in `source` itself, so that the layer

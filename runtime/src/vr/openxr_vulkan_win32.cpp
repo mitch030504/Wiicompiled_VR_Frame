@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <utility>
 #include <vector>
@@ -257,7 +258,7 @@ public:
                 << eye_swapchains_[1].width << 'x' << eye_swapchains_[1].height << ", Vulkan "
                 << VK_API_VERSION_MAJOR(instance_api_version_) << '.' << VK_API_VERSION_MINOR(instance_api_version_)
                 << " instance, timeline semaphores " << (timeline_semaphores_ ? "enabled" : "not enabled")
-                << "; same-queue native eye copies" << (completion_fence_ ? ", released once the GPU finished them" : "");
+                << "; same-queue native eye copies" << (completion_fences_[0] ? ", released once the GPU finished them" : "");
         Log(OpenXRLogLevel::Info, message.str());
         return true;
     }
@@ -428,7 +429,10 @@ public:
         }
         if (!ResizeWritablePair()) return OpenXRBeginStatus::Error;
         packet.xr_frame.serial = next_packet_serial_++;
-        packet.xr_frame.predicted_display_time = last_display_time_ + 2 * last_display_period_;
+        const double lead = overlap_ ? overlap_lead_periods_ : 2.0;
+        packet.xr_frame.predicted_display_time =
+            last_display_time_ + static_cast<XrDuration>(lead * static_cast<double>(last_display_period_));
+        packet_prepared_after_ = last_display_time_;
         packet.xr_frame.predicted_display_period = last_display_period_;
         packet.xr_frame.should_render = last_should_render_;
         for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
@@ -562,6 +566,12 @@ public:
             return OpenXRWindowsVulkanSubmissionStatus::Success;
         }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        if (overlap_ && finishing_ && !finishing_ready_) {
+            const auto finished = WaitForFinishing(timeout_ms, deadline);
+            if (finished != OpenXRWindowsVulkanSubmissionStatus::Success) {
+                return finished;
+            }
+        }
         std::unique_lock lock(submission_mutex_);
         const auto ready = [&] {
             return shutting_down_ ||
@@ -569,7 +579,7 @@ public:
         };
         if (timeout_ms == std::numeric_limits<uint32_t>::max()) {
             submission_cv_.wait(lock, ready);
-        } else if (!submission_cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), ready)) {
+        } else if (!submission_cv_.wait_until(lock, deadline, ready)) {
             return OpenXRWindowsVulkanSubmissionStatus::Timeout;
         }
         if (shutting_down_) {
@@ -579,15 +589,138 @@ public:
             return OpenXRWindowsVulkanSubmissionStatus::Failed;
         }
         lock.unlock();
-        return WaitForGpu(frame.xr_frame.serial, timeout_ms, deadline);
+        if (overlap_) {
+            return OpenXRWindowsVulkanSubmissionStatus::Success;
+        }
+        return WaitForGpu(completion_fences_[pending_fence_], frame.xr_frame.serial, timeout_ms, deadline);
+    }
+
+    bool OverlapFrames(bool requested) {
+        overlap_ = requested && completion_fences_[1] != VK_NULL_HANDLE && !overlap_failed_;
+        if (overlap_ && finishing_swapchains_[0].handle == XR_NULL_HANDLE &&
+            !CreateSwapchainPair(finishing_swapchains_)) {
+            DestroySwapchainPair(finishing_swapchains_);
+            Log(OpenXRLogLevel::Warning, "no third pair of eye swapchains; waiting for the GPU between frames");
+            overlap_failed_ = true;
+            overlap_ = false;
+        }
+        return overlap_;
+    }
+
+    OpenXRBeginStatus HandOverPacket(const OpenXRBackendFrame& packet) {
+        if (!overlap_ || frame_active_ || pending_packet_serial_ == 0 ||
+            packet.xr_frame.serial != pending_packet_serial_) {
+            Fail("HandOverPacket requires the submitted current Vulkan packet");
+            return OpenXRBeginStatus::Error;
+        }
+        // The packet before this one is not shown yet: its turn first. The bound is about a second.
+        auto status = OpenXRBeginStatus::Ready;
+        for (int cycle = 0; finishing_ && status == OpenXRBeginStatus::Ready; ++cycle) {
+            if (cycle == 120) {
+                Fail("the GPU did not finish the eyes");
+                return OpenXRBeginStatus::Error;
+            }
+            status = KeepAliveCycle();
+        }
+        if (status == OpenXRBeginStatus::Error) {
+            return status;
+        }
+        if (finishing_) {
+            // The session stopped, so nothing will show it.
+            if (WaitForGpu(completion_fences_[finishing_fence_], finishing_frame_.xr_frame.serial, 1000,
+                           std::chrono::steady_clock::now() + std::chrono::seconds(1)) !=
+                    OpenXRSubmissionStatus::Success ||
+                !ReleaseFinishing()) {
+                return OpenXRBeginStatus::Error;
+            }
+        }
+        std::swap(eye_swapchains_, finishing_swapchains_);
+        if (packet.presentation.panel.requested) {
+            std::swap(panel_swapchain_, finishing_panel_swapchain_);
+        }
+        finishing_frame_ = packet;
+        finishing_prepared_after_ = packet_prepared_after_;
+        finishing_session_serial_ = render_session_serial_;
+        finishing_space_serial_ = render_space_serial_;
+        finishing_ready_ = false;
+        finishing_ = true;
+        pending_packet_serial_ = 0;
+        std::lock_guard lock(submission_mutex_);
+        finishing_fence_ = pending_fence_;
+        pending_fence_ ^= 1;
+        awaiting_token_ = submitted_token_ = 0;
+        submission_arrived_ = submission_success_ = submission_unsafe_ = false;
+        return status;
+    }
+
+    std::optional<std::chrono::steady_clock::time_point> TakeEyesReadyTime() {
+        return std::exchange(eyes_ready_time_, std::nullopt);
+    }
+
+    OpenXRSubmissionStatus WaitForFinishing(uint32_t timeout_ms, std::chrono::steady_clock::time_point deadline) {
+        const auto status = WaitForGpu(completion_fences_[finishing_fence_], finishing_frame_.xr_frame.serial,
+                                       timeout_ms, deadline);
+        if (status == OpenXRSubmissionStatus::Success) {
+            finishing_ready_ = true;
+            eyes_ready_time_ = std::chrono::steady_clock::now();
+        }
+        return status;
+    }
+
+    bool ReleaseFinishing() {
+        const auto queue_guard = runtime_->LockGraphicsQueue();
+        finishing_ = false;
+        bool released = ReleaseSwapchain(finishing_panel_swapchain_);
+        for (auto& swapchain : finishing_swapchains_) {
+            released = ReleaseSwapchain(swapchain) && released;
+        }
+        return released;
+    }
+
+    // Makes the handed-over eyes the retained ones once the GPU has finished them.
+    bool PromoteFinishing() {
+        if (!finishing_ || (!finishing_ready_ && WaitForFinishing(0, std::chrono::steady_clock::now()) !=
+                                                     OpenXRSubmissionStatus::Success)) {
+            return false;
+        }
+        const diagnostics::Stopwatch release_timer;
+        const bool released = ReleaseFinishing();
+        diagnostics::OnSwapchainRelease(release_timer);
+        const auto& frame = finishing_frame_;
+        if (!released || (frame.presentation.mode != OpenXRWindowsVulkanFrameMode::VirtualScreen &&
+                          (frame.xr_frame.view_state_flags & XR_VIEW_STATE_POSITION_VALID_BIT) == 0)) {
+            diagnostics::OnLayerRejected(diagnostics::ClassifyRejectedLayer(
+                released, frame.xr_frame.should_render, frame.xr_frame.views_valid));
+            return false;
+        }
+        if (active_frame_.predicted_display_period > 0) {
+            // How far ahead of the last known refresh the eyes have to be aimed, as it turned out.
+            const double lead = static_cast<double>(active_frame_.predicted_display_time - finishing_prepared_after_) /
+                                static_cast<double>(active_frame_.predicted_display_period);
+            overlap_lead_periods_ += (std::clamp(lead, 1.0, 8.0) - overlap_lead_periods_) / 8.0;
+        }
+        std::swap(finishing_swapchains_, retained_swapchains_);
+        if (frame.presentation.panel.requested) {
+            std::swap(finishing_panel_swapchain_, retained_panel_swapchain_);
+        }
+        Retain(frame, finishing_session_serial_, finishing_space_serial_);
+        return true;
+    }
+
+    void Retain(const OpenXRWindowsVulkanFrame& frame, uint64_t session_serial, uint64_t space_serial) {
+        retained_panel_valid_ = frame.presentation.panel.requested;
+        retained_frame_ = frame;
+        retained_session_serial_ = session_serial;
+        retained_space_serial_ = space_serial;
+        have_retained_frame_ = true;
     }
 
     // SteamVR on the Steam Frame shows a released image whether or not the GPU has finished it, so
     // the images are kept until it has. Meanwhile the caller repeats the retained layer as it does
     // for any other eyes that are not ready.
-    OpenXRWindowsVulkanSubmissionStatus WaitForGpu(uint64_t token, uint32_t timeout_ms,
+    OpenXRWindowsVulkanSubmissionStatus WaitForGpu(VkFence fence, uint64_t token, uint32_t timeout_ms,
                                                    std::chrono::steady_clock::time_point deadline) {
-        if (completion_fence_ == VK_NULL_HANDLE) {
+        if (fence == VK_NULL_HANDLE) {
             return OpenXRWindowsVulkanSubmissionStatus::Success;
         }
         return diagnostics::Measure(diagnostics::Stage::GpuCompletion, [&] {
@@ -597,7 +730,7 @@ public:
                     std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()));
                 const auto slice = forever ? std::chrono::nanoseconds(std::chrono::milliseconds(100)) : left;
                 const VkResult result =
-                    wait_for_fences_(vk_device_, 1, &completion_fence_, VK_TRUE, static_cast<uint64_t>(slice.count()));
+                    wait_for_fences_(vk_device_, 1, &fence, VK_TRUE, static_cast<uint64_t>(slice.count()));
                 if (result == VK_SUCCESS) {
                     aurora::eye_trace::line("gpu", "%llu", static_cast<unsigned long long>(token));
                     return OpenXRWindowsVulkanSubmissionStatus::Success;
@@ -660,6 +793,8 @@ public:
         if (frame.xr_frame.should_render && frame.xr_frame.views_valid) {
             diagnostics::OnSwapchainRelease(release_timer);
         }
+        // An older frame still handed over goes first, so that this one is not replaced by it.
+        PromoteFinishing();
         const bool position_valid =
             (frame.xr_frame.view_state_flags & XR_VIEW_STATE_POSITION_VALID_BIT) != 0;
         const bool composition_pose_valid =
@@ -679,11 +814,7 @@ public:
             if (frame.presentation.panel.requested) {
                 std::swap(panel_swapchain_, retained_panel_swapchain_);
             }
-            retained_panel_valid_ = frame.presentation.panel.requested;
-            retained_frame_ = frame;
-            retained_session_serial_ = render_session_serial_;
-            retained_space_serial_ = render_space_serial_;
-            have_retained_frame_ = true;
+            Retain(frame, render_session_serial_, render_space_serial_);
         }
         const bool end_ok = EndRetainedFrame(can_submit);
 
@@ -736,6 +867,7 @@ public:
             // of replacing it with a stale-token error.
             return true;
         }
+        fresh = PromoteFinishing() || fresh;
         // Old poses cannot be reused after the runtime changes their coordinate
         // system. Also discard content across session restarts.
         const bool session_changed = retained_session_serial_ != runtime_->SessionRunSerial();
@@ -853,15 +985,21 @@ public:
             return false;
         }
 
-        if (completion_fence_ != VK_NULL_HANDLE) {
-            destroy_fence_(vk_device_, completion_fence_, nullptr);
-            completion_fence_ = VK_NULL_HANDLE;
+        for (VkFence& fence : completion_fences_) {
+            if (fence != VK_NULL_HANDLE) {
+                destroy_fence_(vk_device_, fence, nullptr);
+                fence = VK_NULL_HANDLE;
+            }
         }
         // A queue-tail fence proved that no bridge command can still reference
         // an acquired image. This also makes a conservatively abandoned image
         // releasable after an earlier submission failure.
         AllowAcquiredSwapchainsAfterGpuDrain();
         ReleaseAcquiredSwapchains();
+        if (finishing_) {
+            ReleaseFinishing();
+        }
+        overlap_ = overlap_failed_ = false;
         if (frame_active_ && runtime_ != nullptr) {
             // Shutdown is required to run on the XR owner thread after Aurora's
             // worker is idle, so it is safe to close an abandoned frame here.
@@ -1153,7 +1291,10 @@ private:
         }
         if (CreateSwapchain(panel_swapchain_, kOpenXRPanelLayerWidth, kOpenXRPanelLayerHeight, "settings panel") &&
             CreateSwapchain(retained_panel_swapchain_, kOpenXRPanelLayerWidth, kOpenXRPanelLayerHeight,
-                            "settings panel")) {
+                            "settings panel") &&
+            (completion_fences_[0] == VK_NULL_HANDLE ||
+             CreateSwapchain(finishing_panel_swapchain_, kOpenXRPanelLayerWidth, kOpenXRPanelLayerHeight,
+                             "settings panel"))) {
             panel_swapchains_ready_ = true;
             Log(OpenXRLogLevel::Info, "OpenXR settings panel layer ready");
             return true;
@@ -1165,7 +1306,7 @@ private:
     }
 
     void DestroyPanelSwapchains() {
-        for (auto* swapchain : {&panel_swapchain_, &retained_panel_swapchain_}) {
+        for (auto* swapchain : {&panel_swapchain_, &retained_panel_swapchain_, &finishing_panel_swapchain_}) {
             if (swapchain->handle != XR_NULL_HANDLE && !swapchain->acquired) {
                 const auto queue_guard = runtime_ ? runtime_->LockGraphicsQueue() : OpenXRRuntime::GraphicsQueueGuard{nullptr, nullptr};
                 xrDestroySwapchain(swapchain->handle);
@@ -1184,6 +1325,7 @@ private:
         ReapRetiredPairs(true);
         DestroySwapchainPair(eye_swapchains_);
         DestroySwapchainPair(retained_swapchains_);
+        DestroySwapchainPair(finishing_swapchains_);
         have_retained_frame_ = false;
         retained_frame_ = {};
         swapchain_format_ = VK_FORMAT_UNDEFINED;
@@ -1240,23 +1382,27 @@ private:
         vk_device_ = device;
         get_queue(device, queue_family, queue_index, &vk_queue_);
         const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (create_fence(device, &info, nullptr, &completion_fence_) != VK_SUCCESS) {
-            completion_fence_ = VK_NULL_HANDLE;
+        for (VkFence& fence : completion_fences_) {
+            if (create_fence(device, &info, nullptr, &fence) != VK_SUCCESS) {
+                fence = VK_NULL_HANDLE;
+                break;
+            }
         }
 #else
         (void)device; (void)queue_family; (void)queue_index;
 #endif
     }
 
-    // Signals completion_fence_ once everything queued so far is done. The fence is idle here: the
-    // XR thread waited for it before it asked for the next submission.
+    // Signals the packet's fence once everything queued so far is done. The fence is idle here: the
+    // XR thread waited for it before it asked for the submission that uses it next.
     bool QueueCompletionFence() {
-        if (completion_fence_ == VK_NULL_HANDLE) {
+        const VkFence fence = completion_fences_[pending_fence_];
+        if (fence == VK_NULL_HANDLE) {
             return true;
         }
         void* const guard = aurora_vulkan_win32_lock_queue();
-        const bool queued = reset_fences_(vk_device_, 1, &completion_fence_) == VK_SUCCESS &&
-                            queue_submit_(vk_queue_, 0, nullptr, completion_fence_) == VK_SUCCESS;
+        const bool queued = reset_fences_(vk_device_, 1, &fence) == VK_SUCCESS &&
+                            queue_submit_(vk_queue_, 0, nullptr, fence) == VK_SUCCESS;
         aurora_vulkan_win32_unlock_queue(guard);
         return queued;
     }
@@ -1309,7 +1455,10 @@ private:
     VkInstance vk_instance_ = VK_NULL_HANDLE;
     VkDevice vk_device_ = VK_NULL_HANDLE;
     VkQueue vk_queue_ = VK_NULL_HANDLE;
-    VkFence completion_fence_ = VK_NULL_HANDLE;
+    // One for the packet Aurora renders, one for the packet the GPU finishes.
+    std::array<VkFence, 2> completion_fences_{};
+    uint32_t pending_fence_ = 0; // guarded by submission_mutex_ once a packet is out
+    uint32_t finishing_fence_ = 1;
     uint32_t instance_api_version_ = 0;
     bool timeline_semaphores_ = false;
     bool hooks_installed_ = false;
@@ -1318,6 +1467,22 @@ private:
     OpenXRWindowsVulkanGraphicsRequirements requirements_{};
     std::array<EyeSwapchain, kOpenXREyeCount> eye_swapchains_{};
     std::array<EyeSwapchain, kOpenXREyeCount> retained_swapchains_{};
+    // The packet handed over, submitted but perhaps not finished by the GPU (HandOverPacket). The
+    // pairs rotate: written by Aurora, finishing, shown.
+    bool overlap_ = false;
+    bool overlap_failed_ = false;
+    bool finishing_ = false;
+    bool finishing_ready_ = false;
+    std::array<EyeSwapchain, kOpenXREyeCount> finishing_swapchains_{};
+    EyeSwapchain finishing_panel_swapchain_{};
+    OpenXRWindowsVulkanFrame finishing_frame_{};
+    uint64_t finishing_session_serial_ = 0;
+    uint64_t finishing_space_serial_ = 0;
+    std::optional<std::chrono::steady_clock::time_point> eyes_ready_time_;
+    // Refreshes from the last one known when a packet is prepared to the one that shows it.
+    double overlap_lead_periods_ = 4.0;
+    XrTime packet_prepared_after_ = 0;
+    XrTime finishing_prepared_after_ = 0;
     // As the D3D12 backend's.
     std::array<OpenXREyeSize, kOpenXREyeCount> eye_size_{};
     std::array<OpenXREyeSize, kOpenXREyeCount> requested_eye_size_{};
@@ -1419,6 +1584,13 @@ OpenXRSubmissionStatus OpenXRWindowsVulkanBackend::CopyRenderedEyes(const OpenXR
     return m_impl->CopyRenderedEyes(frame);
 }
 OpenXRBeginStatus OpenXRWindowsVulkanBackend::KeepAliveCycle() { return m_impl->KeepAliveCycle(); }
+bool OpenXRWindowsVulkanBackend::OverlapFrames(bool requested) { return m_impl->OverlapFrames(requested); }
+OpenXRBeginStatus OpenXRWindowsVulkanBackend::HandOverPacket(const OpenXRBackendFrame& packet) {
+    return m_impl->HandOverPacket(packet);
+}
+std::optional<std::chrono::steady_clock::time_point> OpenXRWindowsVulkanBackend::TakeEyesReadyTime() {
+    return m_impl->TakeEyesReadyTime();
+}
 
 bool OpenXRWindowsVulkanBackend::Shutdown() { return m_impl->Shutdown(); }
 
