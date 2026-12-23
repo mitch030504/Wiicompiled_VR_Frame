@@ -41,12 +41,18 @@
 #include <mmsystem.h>
 #include <dbghelp.h>
 #else
+#include <fcntl.h>
 #include <signal.h>
 #if defined(__x86_64__)
 // Only the x86 POSIX fault path inspects ucontext_t to recover the page-fault
-// write bit. macOS deprecates ucontext and requires _XOPEN_SOURCE just to
-// include the header, while the arm64 handler does not use it at all.
+// write bit. macOS exposes the signal-handler context through sys/ucontext.h;
+// avoid ucontext.h itself because its deprecated user-context APIs require
+// _XOPEN_SOURCE. The arm64 handler does not inspect a host context at all.
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
 #endif
 #include <unistd.h>
 #if defined(__GLIBC__)
@@ -60,6 +66,9 @@
 #endif
 
 #include "abi_bridge.h"
+#include "audio_backend.h"
+#include "boot_race.h"
+#include "guest_abi/guest_region.h"
 #include "guest_flat_memory.h"
 #include "gx_guest_write.h"
 #include "gx_thread.h"
@@ -70,7 +79,9 @@
 #include "aurora_events.h"
 #include "wii_remote_input.h"
 #include "discord_presence.h"
+#include "voice_chat.h"
 #include "physical_wheel.h"
+#include "steam_input_layout.h"
 #include "fiber_manager.h"
 #include "hle_stubs.h"
 #include "runtime_config.h"
@@ -84,9 +95,18 @@
 
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <dlfcn.h>
+#include <unwind.h>
 // Renames main() to SDL_main(), which SDLActivity's nativeRunMain resolves
 // from libmain.so with dlsym once the Java side has set up the surface.
 #include <SDL3/SDL_main.h>
+#elif defined(MKW_PLATFORM_VISIONOS)
+#include <dlfcn.h>
+#include <unwind.h>
+// The SwiftUI app owns main(); it starts the runtime on its own thread through
+// mkw_runtime_main (src/platform/visionos/visionos_host.mm). Stdout and stderr
+// go nowhere on a device, so the transcript is mirrored to the unified log.
+#include <os/log.h>
 #endif
 #include <dolphin/vi.h>
 
@@ -174,6 +194,8 @@ private:
 #endif
 } // namespace
 
+extern const char* const kMkwSetupVersion;
+
 namespace {
 
 std::string g_lastEntryLabel;
@@ -181,6 +203,7 @@ std::atomic_bool g_auroraInitialized{false};
 std::atomic_flag g_abortSignalHandled = ATOMIC_FLAG_INIT;
 std::atomic_bool g_fatalErrorReported{false};
 std::atomic_bool g_fatalPopupShown{false};
+bool g_headless = false;
 std::atomic<int> g_lastExitCode{0};
 std::atomic_bool g_exitCodeSet{false};
 
@@ -271,9 +294,10 @@ void WriteProcessTranscriptChunk(ProcessTranscriptState& state, const char* data
 
 void PumpTranscriptPipe(ProcessTranscriptState& state, int readFd, int mirrorFd) {
     std::array<char, 4096> buffer{};
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
     // Android sends stdout/stderr to /dev/null, so the mirror fd shows nothing;
-    // forward complete lines to logcat as well (tag WiiCompiled).
+    // forward complete lines to logcat as well (tag WiiCompiled). visionOS has
+    // the same problem and gets them in the unified log (Console.app, Xcode).
     std::string pendingLine;
 #endif
     for (;;) {
@@ -306,18 +330,26 @@ void PumpTranscriptPipe(ProcessTranscriptState& state, int readFd, int mirrorFd)
         }
 
         WriteProcessTranscriptChunk(state, buffer.data(), static_cast<size_t>(bytesRead));
+#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
+        const auto forwardLine = [](const char* line) {
 #if defined(__ANDROID__)
+            __android_log_write(ANDROID_LOG_INFO, "WiiCompiled", line);
+#else
+            static os_log_t log = os_log_create("org.wiicompiled.vision", "runtime");
+            os_log(log, "%{public}s", line);
+#endif
+        };
         pendingLine.append(buffer.data(), static_cast<size_t>(bytesRead));
         size_t lineStart = 0;
         for (size_t newline = pendingLine.find('\n'); newline != std::string::npos;
              newline = pendingLine.find('\n', lineStart)) {
             const std::string line = pendingLine.substr(lineStart, newline - lineStart);
-            __android_log_write(ANDROID_LOG_INFO, "WiiCompiled", line.c_str());
+            forwardLine(line.c_str());
             lineStart = newline + 1;
         }
         pendingLine.erase(0, lineStart);
         if (pendingLine.size() > 3500) {
-            __android_log_write(ANDROID_LOG_INFO, "WiiCompiled", pendingLine.c_str());
+            forwardLine(pendingLine.c_str());
             pendingLine.clear();
         }
 #endif
@@ -369,6 +401,9 @@ bool InstallTranscriptPipe(int& outReadFd, int& outWriteFd, int targetFd) {
     if (::pipe(pipeFds) != 0) {
         return false;
     }
+    // Spawned helpers must not keep the transcript open; its reader waits for EOF on shutdown.
+    ::fcntl(pipeFds[0], F_SETFD, FD_CLOEXEC);
+    ::fcntl(pipeFds[1], F_SETFD, FD_CLOEXEC);
 #endif
 
     outReadFd = pipeFds[0];
@@ -420,10 +455,13 @@ void AttachParentConsoleForDiagnostics() {
 void AttachParentConsoleForDiagnostics() {}
 #endif
 
-// The setup writes build-fingerprint.json beside every product executable; its SetupVersion is
-// the only version identity the runtime has (products are compiled locally, so nothing is baked
-// into the binary). Surface it at the top of the transcript so every attached log self-identifies.
+// The macOS and Linux local builds bake the setup version in; the Windows setup instead writes it
+// to build-fingerprint.json beside the executable. Surfaced at the top of the transcript so every
+// attached log self-identifies.
 std::string ReadInstalledSetupVersion() {
+    if (const std::string_view builtIn = kMkwSetupVersion; !builtIn.empty()) {
+        return std::string(builtIn);
+    }
     const auto directory = RuntimeConfigFile::ExecutableDirectory();
     if (!directory) {
         return {};
@@ -667,7 +705,7 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
         symbol->MaxNameLen = MAX_SYM_NAME;
         if (symbolsReady && SymFromAddr(process, addr, &symbolDisp, symbol)) {
             symbolName = symbol->Name;
-        } else if (auto info = TranslatedFunctionRegistry::FindByHostAddress(static_cast<uintptr_t>(addr))) {
+        } else if (auto info = FindTranslatedFunctionByHostAddress(static_cast<uintptr_t>(addr))) {
             // DbgHelp could not name it; the translated-function registry can.
             translatedFuncName = info->name;
             ppcAddress = info->address;
@@ -706,6 +744,63 @@ std::string FormatHostStackTrace(unsigned framesToSkip) {
         out << ")\n";
     }
     return out.str();
+#elif defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
+    // No DbgHelp here: _Unwind_Backtrace walks the calling thread (an abort handler included,
+    // through the signal frame) and dladdr names what a dynamic symbol table exports. Everything
+    // else, the runtime's, Aurora's and the translated functions alike, is named offline from the
+    // module offset: the library keeps its full symbol table. The translated-function registry is
+    // not asked, since it attributes any address to the nearest translated function before it.
+    // The process is ending, so the strict async-signal-safety these calls lack does not matter.
+    struct Walk {
+        std::array<void*, 64> frames{};
+        unsigned count = 0;
+    } walk;
+    _Unwind_Backtrace(
+        [](struct _Unwind_Context* context, void* arg) -> _Unwind_Reason_Code {
+            auto* walk = static_cast<Walk*>(arg);
+            if (walk->count >= walk->frames.size()) {
+                return _URC_END_OF_STACK;
+            }
+            if (const uintptr_t pc = _Unwind_GetIP(context); pc != 0) {
+                walk->frames[walk->count++] = reinterpret_cast<void*>(pc);
+            }
+            return _URC_NO_REASON;
+        },
+        &walk);
+    std::ostringstream out;
+    if (walk.count <= framesToSkip) {
+        out << "[runtime] host stack trace unavailable (_Unwind_Backtrace returned " << walk.count << " frames)\n";
+        return out.str();
+    }
+#if defined(MKW_PLATFORM_VISIONOS)
+    // The game framework is that build's WiiCompiledGame or RetroRewindGame binary.
+    out << "[runtime] host stack trace (most recent call first; name the game framework's frames with "
+           "atos -o <that build's framework binary> -l 0 <module offsets>):\n";
+#else
+    out << "[runtime] host stack trace (most recent call first; name the libmain.so frames with "
+           "llvm-symbolizer --obj=<that build's libmain.so> <module offsets>):\n";
+#endif
+    for (unsigned i = framesToSkip; i < walk.count; ++i) {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(walk.frames[i]);
+        Dl_info info{};
+        const bool known = dladdr(walk.frames[i], &info) != 0;
+        const char* modulePath = known && info.dli_fname != nullptr ? info.dli_fname : "?";
+        out << "  [" << std::setw(2) << std::setfill('0') << (i - framesToSkip) << std::setfill(' ') << "] "
+            << modulePath << "!";
+        // Bionic's dladdr names a symbol only when the address lies inside it.
+        if (known && info.dli_sname != nullptr) {
+            out << info.dli_sname << " + 0x" << std::hex << std::uppercase
+                << (addr - reinterpret_cast<uintptr_t>(info.dli_saddr));
+        } else {
+            out << "?" << std::hex << std::uppercase;
+        }
+        out << " (0x" << addr;
+        if (known && info.dli_fbase != nullptr) {
+            out << ", module+0x" << (addr - reinterpret_cast<uintptr_t>(info.dli_fbase));
+        }
+        out << std::dec << std::nouppercase << ")\n";
+    }
+    return out.str();
 #else
     (void)framesToSkip;
     return {};
@@ -729,6 +824,7 @@ void WriteFatalLogImpl(std::string_view reason, std::string_view extraDetails = 
     out << "[runtime] fatal log" << std::endl;
     out << "[runtime] reason: " << reason << std::endl;
     out << "[runtime] timestamp(seconds): " << nowSecs << std::endl;
+    out << "[runtime] game: " << GuestRegion::CurrentFacts().gameId << std::endl;
     out << "[runtime] entry: " << (g_lastEntryLabel.empty() ? "<unknown>" : g_lastEntryLabel) << std::endl;
     if (!extraDetails.empty()) {
         out << "[runtime] details: " << extraDetails << std::endl;
@@ -792,7 +888,7 @@ void LogHostAddress(const char* label, int index, const void* address) {
 #endif
 
 void DumpHostStackTrace() {
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
     static std::atomic_flag s_inProgress = ATOMIC_FLAG_INIT;
     if (s_inProgress.test_and_set()) {
         return;
@@ -831,7 +927,7 @@ void MarkFatalErrorReported() {
 }
 
 void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) noexcept {
-    if (g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
+    if (g_headless || g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -1172,6 +1268,7 @@ LONG ReportFatalSehAndExit(EXCEPTION_POINTERS* info) {
                      << " at host address 0x" << record->ExceptionInformation[1];
     }
     popupDetails << ".\n\nThe process transcript and crash log contain the full CPU and stack diagnostics.";
+    SteamInputLayout::Release();
     ShowRuntimeFatalPopup("a native crash occurred", popupDetails.str());
     DumpHostStackTrace();
 
@@ -1223,7 +1320,11 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     // error code x86 pushes on a page fault records whether it was a write.
     if (ucontextVoid != nullptr) {
         auto* uc = static_cast<ucontext_t*>(ucontextVoid);
+#if defined(__APPLE__)
+        isWrite = uc->uc_mcontext != nullptr && (uc->uc_mcontext->__es.__err & 0x2) != 0;
+#else
         isWrite = (uc->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;
+#endif
     }
 #endif
 
@@ -1268,6 +1369,7 @@ void PosixMemoryFaultHandler(int sig, siginfo_t* info, void* ucontextVoid) {
     }
     popupDetails << ".\n\nThe process transcript and crash log contain the full CPU and stack "
                     "diagnostics.";
+    SteamInputLayout::Release();
     ShowRuntimeFatalPopup("a native crash occurred", popupDetails.str());
 #if defined(__GLIBC__)
     {
@@ -1317,6 +1419,7 @@ void AbortSignalHandler(int signum) {
     // abort() bypasses atexit, so the guest-memory fault summary has to be
     // emitted here too. It is idempotent, so a later AtExitHandler is a no-op.
     GuestFlat::LogFaultSummary();
+    SteamInputLayout::Release();
 
     ShowRuntimeFatalPopup("a fatal internal error occurred",
                           "The process called abort while running the game or Aurora renderer.\n\n"
@@ -1330,7 +1433,11 @@ void AbortSignalHandler(int signum) {
         std::_Exit(EXIT_FAILURE);
     }
 
-    WriteFatalLogImpl("sigabrt");
+    // The handler runs on the thread that called abort(), so its stack names the assertion or
+    // renderer path that gave up (an Aurora fatal log line, when there was one, is in console.log).
+    const std::string hostStack = FormatHostStackTrace(1);
+    const std::string details = hostStack.empty() ? std::string{} : "\n" + hostStack;
+    WriteFatalLogImpl("sigabrt", details);
 
     std::fflush(stderr);
     std::fflush(stdout);
@@ -1352,6 +1459,7 @@ void SetRuntimeExitCode(int code) {
 
 // Global handler called via atexit() to flush buffers before any exit
 static void AtExitHandler() {
+    SteamInputLayout::Release();
     // End-of-run guest memory report. This runs before the fatal-report check
     // below because the counters describe the whole session and are just as
     // interesting after a crash as after a clean exit.
@@ -1376,6 +1484,7 @@ static void AtExitHandler() {
 
 // Global terminate handler for uncaught exceptions
 static void TerminateHandler() {
+    SteamInputLayout::Release();
     // Skip detailed dump if already reported
     if (g_fatalErrorReported.load(std::memory_order_acquire)) {
         std::fflush(stderr);
@@ -1433,13 +1542,29 @@ int RuntimeMain(int argc, char** argv) {
     
     std::string currentEntryLabel;
 
+    // `--headless`: with a boot race, run without a window, sound or dialogs.
+    g_headless = std::any_of(argv + 1, argv + argc,
+                             [](const char* arg) { return std::string_view(arg) == "--headless"; });
+
     try {
-        if (argc != 1) {
-            throw std::invalid_argument("The game runtime does not accept command-line options; use Config.toml through the installed host.");
+        for (int i = 1; i < argc; ++i) {
+            if (std::string_view(argv[i]) != "--headless" && !BootRace::ParseArgument(argv[i])) {
+                throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
+                                            "'; the game runtime only accepts --race[=<course id>], --race-cpu and --headless, use Config.toml through the installed host.");
+            }
+        }
+        if (g_headless && !BootRace::Requested()) {
+            throw std::invalid_argument("--headless needs --race[=<course id>] or --race-cpu");
+        }
+        if (g_headless) {
+            AudioBackend::Instance().SetSilenced(true);
         }
         RuntimeConfigFile::LogLoadedConfig();
-        if (RuntimeConfigFile::DiscordPresenceEnabled()) {
+        if (!g_headless && RuntimeConfigFile::DiscordPresenceEnabled()) {
             DiscordPresence::Initialize(RuntimeConfigFile::DiscordClientId(), "Mario Kart Wii");
+        }
+        if (!g_headless) {
+            VoiceChat::Initialize();
         }
         SystemBridge::Initialize();
         TranslatedFunctionRegistry::Finalize();
@@ -1462,10 +1587,10 @@ int RuntimeMain(int argc, char** argv) {
         const std::string auroraCachePath = RuntimeConfigFile::PathToUtf8(rendererCacheDirectory);
         auroraConfig.userPath = auroraUserPath.c_str();
         auroraConfig.cachePath = auroraCachePath.c_str();
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
         // Aurora defaults resourcesPath to SDL_GetBasePath(), which is empty on
-        // Android; the transferable pipeline cache lives with the other bundled
-        // resources the activity unpacked.
+        // Android (and with SDL's offscreen driver on visionOS); the transferable
+        // pipeline cache lives with the other bundled resources.
         std::string auroraResourcesPath;
         if (const auto resources = RuntimeConfigFile::ExecutableDirectory()) {
             auroraResourcesPath = RuntimeConfigFile::PathToUtf8(*resources);
@@ -1474,14 +1599,17 @@ int RuntimeMain(int argc, char** argv) {
 #endif
         auroraConfig.logCallback = &RuntimeAuroraLogCallback;
         auroraConfig.logLevel = LOG_DEBUG;
+        RuntimeConfigFile::MigrateLegacyForceAspect();
         const bool configWidescreen = RuntimeConfigFile::WidescreenEnabled(true);
+        const bool forceAspect = RuntimeConfigFile::ForceAspectEnabled();
         auroraConfig.windowWidth = configWidescreen ? 854 : 640;
         auroraConfig.windowHeight = 480;
         auroraConfig.windowWidth = RuntimeConfigFile::WindowWidth(auroraConfig.windowWidth);
         auroraConfig.windowHeight = RuntimeConfigFile::WindowHeight(auroraConfig.windowHeight);
         auroraConfig.hasWindowPosition = RuntimeConfigFile::WindowPosition(
             auroraConfig.windowPosX, auroraConfig.windowPosY);
-        auroraConfig.allowJoystickBackgroundEvents = true;
+        auroraConfig.allowJoystickBackgroundEvents = !g_headless;
+        auroraConfig.startHidden = g_headless;
         auroraConfig.disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
         // Dolphin-style custom textures. Aurora indexes <userPath>/texture_replacements
         // once during aurora_initialize, so both knobs only take effect on the next launch.
@@ -1490,10 +1618,11 @@ int RuntimeMain(int argc, char** argv) {
         auroraConfig.allowTextureReplacements = RuntimeConfigFile::TextureReplacements(false);
         auroraConfig.allowTextureDumps = auroraConfig.allowTextureReplacements &&
                                          RuntimeConfigFile::TextureDumps(false);
-        // No vsync knob: aurora always configures a non-blocking present mode.
+        auroraConfig.vsync = RuntimeConfigFile::Vsync();
         auroraConfig.desiredBackend = BACKEND_AUTO;
         const float resolutionMultiplier = RuntimeConfigFile::ResolutionMultiplier(1.0f);
-        ConfigureMkwDynamicAspect(configWidescreen, auroraConfig.windowWidth, auroraConfig.windowHeight);
+        ConfigureMkwDynamicAspect(configWidescreen, forceAspect,
+                                  auroraConfig.windowWidth, auroraConfig.windowHeight);
         VISetFrameBufferScale(resolutionMultiplier);
         // One table for both directions. RuntimeConfigFile::IsSupportedGraphicsApi
         // whitelists exactly these config names, so an unrecognised value has
@@ -1547,7 +1676,9 @@ int RuntimeMain(int argc, char** argv) {
 
         // SDL only reads its Wii driver hint when the joystick subsystem starts, which
         // aurora_initialize does; a Bluetooth Wii Remote paired before launch must be
-        // visible on that first scan.
+        // visible on that first scan. This fork keeps the KPAD/WPAD HLE (the VR
+        // controllers stand in for a Wii Remote through it), so real remotes still
+        // reach the game through SDL rather than the emulated Bluetooth stack.
         WiiRemoteInput::ConfigureSdlHints(RuntimeConfigFile::WiiRemotesEnabled(true));
 
         const AuroraInfo auroraInfo = aurora_initialize(0, nullptr, &auroraConfig);
@@ -1567,6 +1698,9 @@ int RuntimeMain(int argc, char** argv) {
         aurora_set_frame_worker_wait_callback(ServiceGuestTimingDuringAuroraFrameWait);
         GxGuestWrite::InstallAuroraHooks();
         GxThread::Configure(RuntimeConfigFile::GxThread());
+        aurora_set_gx_deindex_vertices(RuntimeConfigFile::DeindexVertices());
+        aurora_set_gx_geometry_cache_mb(RuntimeConfigFile::GeometryCacheMb());
+        aurora_set_gx_native_vertex_input(RuntimeConfigFile::NativeVertexInput());
         GxThread::SetWaitCallback(ServiceGuestTimingDuringAuroraFrameWait);
         GxThread::Start();
         if (GxThread::Enabled()) {
@@ -1582,15 +1716,26 @@ int RuntimeMain(int argc, char** argv) {
         UpdateMkwDynamicAspectSurface(auroraInfo.windowSize.native_fb_width,
                                       auroraInfo.windowSize.native_fb_height);
         settings_overlay::InitializeRuntimeSettings();
+#if !defined(__ANDROID__)
+        // A desktop Steam client's controller layout; the Quest has neither Steam nor its layouts.
+        if (!g_headless) {
+            SteamInputLayout::Initialize(RuntimeConfigFile::SteamInputOverrideEnabled(),
+                                         RuntimeConfigFile::SteamInputAppId());
+        }
+#endif
+        if (BootRace::Requested()) {
+            aurora_set_skip_unready_pipelines(false);
+        }
         RT_LOG(RT_TAG_CONFIG) << "video.widescreen=" << (configWidescreen ? "true" : "false")
+                  << " force_aspect=" << (forceAspect ? "true" : "false")
                   << " SCGetAspectRatio=" << (configWidescreen ? 1 : 0)
                   << " resolutionMultiplier=" << resolutionMultiplier
                   << " window=" << auroraInfo.windowSize.width << "x" << auroraInfo.windowSize.height
                   << " native=" << auroraInfo.windowSize.native_fb_width << "x"
                   << auroraInfo.windowSize.native_fb_height
-                  << " viewportPolicy=" << (g_dynamicAspectRatioEnabled ? "stretch" : "fit")
+                  << " viewportPolicy=" << (forceAspect ? (configWidescreen ? "16:9" : "fit") : "stretch")
                   << " presentAspect="
-                  << (g_dynamicAspectRatioEnabled ? "surface (dynamic EGG canvas)" : "4:3")
+                  << (forceAspect ? (configWidescreen ? "16:9" : "4:3") : "surface (dynamic EGG canvas)")
                   << std::endl;
         g_auroraInitialized.store(true, std::memory_order_release);
 
@@ -1631,11 +1776,13 @@ int RuntimeMain(int argc, char** argv) {
         // Shutdown fiber system
         Fiber::GuestFiberManager::Shutdown();
         WindowPlacementPersistence::Flush(true);
+        SteamInputLayout::Release();
         GxThread::Stop();
         mkw::vr::OpenXRShutdownBeforeAurora();
         physical_wheel::Shutdown();
         aurora_shutdown();
         DiscordPresence::Shutdown();
+        VoiceChat::Shutdown();
         SetRuntimeExitCodeImpl(0);
         ShutdownProcessTranscript();
         return 0;
@@ -1647,6 +1794,7 @@ int RuntimeMain(int argc, char** argv) {
                 << " len=0x" << ex.length()
                 << std::dec << std::nouppercase
                 << " reason=" << ex.reason();
+        SteamInputLayout::Release();
         ShowRuntimeFatalPopup("a guest memory access was out of bounds", details.str());
         WriteFatalLogImpl("access_violation", details.str());
         SetRuntimeExitCodeImpl(1);
@@ -1657,11 +1805,13 @@ int RuntimeMain(int argc, char** argv) {
         physical_wheel::Shutdown();
         aurora_shutdown();
         DiscordPresence::Shutdown();
+        VoiceChat::Shutdown();
         ShutdownProcessTranscript();
         return 1;
     } catch (const std::exception& ex) {
         std::cerr << "Runtime error: " << ex.what() << std::endl;
         SystemBridge::DumpCpuState(TryGetCpuContext());
+        SteamInputLayout::Release();
         ShowRuntimeFatalPopup("a runtime exception occurred", ex.what());
         WriteFatalLogImpl("exception");
         SetRuntimeExitCodeImpl(1);
@@ -1672,12 +1822,21 @@ int RuntimeMain(int argc, char** argv) {
         physical_wheel::Shutdown();
         aurora_shutdown();
         DiscordPresence::Shutdown();
+        VoiceChat::Shutdown();
         ShutdownProcessTranscript();
         return 1;
     }
 }
 
+#if defined(MKW_PLATFORM_VISIONOS)
+// The visionOS app bridge (src/platform/visionos/visionos_host.mm) calls this on
+// the game thread once the immersive space is open; main() belongs to SwiftUI.
+extern "C" int mkw_runtime_main(int argc, char** argv) {
+    return RuntimeMain(argc, argv);
+}
+#else
 int main(int argc, char** argv) {
     return RuntimeMain(argc, argv);
 }
+#endif
 extern "C" bool g_dynamicAspectRatioEnabled = false;

@@ -7,6 +7,9 @@
 #include <stdexcept>
 #include <unordered_map>
 
+// The walks name guest addresses by PAL identity (MKW_GADDR); these tests run as PAL RMCP01.
+extern "C" const uint8_t kMkwGuestRegion = 0;
+
 namespace {
 
 int g_failures = 0;
@@ -178,14 +181,86 @@ void TestUnavailableGuestData() {
     Check(Resolve().failed_step != nullptr, "an unreadable local accessor fails");
 }
 
+// KartState+0xC bit 27, reached through accessor+4, marks a Bullet Bill.
+void TestBulletBill() {
+    const auto in_bullet = [](const mkw::vr::detail::LocalPlayerKartRead& player) {
+        return mkw::vr::detail::LocalPlayerInBullet<GuestMemory>(player);
+    };
+    constexpr uint32_t kState = 0x81400000u;
+    MakeRace(5);
+    const auto local = Resolve();
+    GuestMemory::Write32(local.accessor + 4, kState);
+    GuestMemory::Write32(kState + 0xC, 0);
+    Check(!in_bullet(local), "a normal kart is not a Bullet Bill");
+    GuestMemory::Write32(kState + 0xC, 1u << 27);
+    Check(in_bullet(local), "the local kart's Bullet Bill flag is read");
+    GuestMemory::Write32(kState + 0xC, 0xFFFFFFFFu);
+    Check(in_bullet(local), "other state flags do not hide the Bullet Bill");
+    GuestMemory::Write32(kState + 0xC, ~(1u << 27));
+    Check(!in_bullet(local), "other state flags are not a Bullet Bill");
+    GuestMemory::Write32(kState + 0xC, 0);
+    Check(!in_bullet(local), "the Bullet Bill ends when its flag clears");
+
+    GuestMemory::Write32(kState + 0xC, 1u << 27);
+    auto failed = local;
+    failed.failed_step = "local kart accessor";
+    Check(!in_bullet(failed), "a failed kart read is never a Bullet Bill");
+    // Physical address 0 is MEM1, so low addresses read back: the null guards
+    // must not depend on a fault. Address 0x4 holds a Bullet Bill's state and
+    // 0xC a set flag, which a read through a null pointer would find.
+    auto no_accessor = local;
+    no_accessor.accessor = 0;
+    GuestMemory::Write32(0x4u, kState);
+    Check(!in_bullet(no_accessor), "a missing accessor is never a Bullet Bill");
+    GuestMemory::fault_address = kState + 0xC;
+    Check(!in_bullet(local), "an unreadable state is never a Bullet Bill");
+    GuestMemory::fault_address = 0;
+    GuestMemory::Write32(local.accessor + 4, 0);
+    GuestMemory::Write32(0xCu, 1u << 27);
+    Check(!in_bullet(local), "a null state pointer is never a Bullet Bill");
+    GuestMemory::bytes.erase(local.accessor + 4);
+    Check(!in_bullet(local), "an unreadable accessor is never a Bullet Bill");
+}
+
+// The Vision Pro opens its immersive space only for a race a player on this console takes
+// part in: never the title screen's demo race, whose racers are all CPUs.
+void TestLocalHuman() {
+    MakeRace(0);
+    for (uint32_t i = 1; i < 12; ++i) {
+        GuestMemory::Write32(kRaceData + 0x38 + i * 0xF0, 1); // CPU
+    }
+    Check(mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "an offline race has its local human");
+    MakeRace(7);
+    Check(mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "an online race finds its local human anywhere");
+    MakeRace(0);
+    for (uint32_t i = 0; i < 12; ++i) {
+        GuestMemory::Write32(kRaceData + 0x38 + i * 0xF0, 1); // CPU, the demo race
+    }
+    Check(!mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "the demo race has no local human");
+    MakeRace(0);
+    GuestMemory::bytes[kRaceData + 0x26] = 0;
+    Check(!mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "no local screen, no local human");
+    MakeRace(0);
+    GuestMemory::bytes[kRaceData + 0xB84] = 0xFF;
+    Check(!mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "an unassigned screen has no racer");
+    MakeRace(0);
+    GuestMemory::Write32(0x809BD728u, 0);
+    Check(!mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "no race data, no race");
+    MakeRace(0);
+    GuestMemory::fault_address = kRaceData + 0x24;
+    Check(!mkw::vr::detail::RaceHasLocalHuman<GuestMemory>(), "a faulting read is no race");
+}
+
 } // namespace
 
 int main() {
+    TestLocalHuman();
     TestSinglePlayer();
     TestEveryOnlineSlot();
     TestRosterRemapping();
     TestNoOpponentFallback();
     TestInvalidMapping();
     TestUnavailableGuestData();
+    TestBulletBill();
     return g_failures == 0 ? 0 : 1;
 }

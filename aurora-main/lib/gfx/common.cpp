@@ -1,11 +1,15 @@
 #include "common.hpp"
+#include "../gx/geometry_cache.hpp"
+#include "../gx/native_wheel.hpp"
 #include "staging_map.hpp"
 #include "../gx/shader_info.hpp"
+#include "geometry_buffer.hpp"
 
 #include "clear.hpp"
 #include "depth_peek.hpp"
 #include "efb_ram_copy.hpp"
 #include "eye_pass_plan.hpp"
+#include "stereo_multiview.hpp"
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
 #include "../gx/pipeline.hpp"
@@ -28,7 +32,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <ranges>
 
 #include <absl/container/flat_hash_map.h>
 #include <magic_enum.hpp>
@@ -42,10 +45,13 @@ using webgpu::g_device;
 using webgpu::g_instance;
 using webgpu::g_queue;
 
+struct DebugFrameData {
 #ifdef AURORA_GFX_DEBUG_GROUPS
-std::vector<std::string> g_debugGroupStack;
-std::vector<std::string> g_debugMarkers;
+  std::vector<std::string> groups;
+  std::vector<std::string> markers;
 #endif
+};
+DebugFrameData g_debugFrame;
 
 constexpr uint64_t StagingBufferSize = UniformBufferSize + VertexBufferSize + IndexBufferSize + StorageBufferSize +
                                        (UseTextureBuffer ? TextureUploadSize : 0);
@@ -149,11 +155,16 @@ wgpu::BindGroupLayout g_staticBindGroupLayout;
 wgpu::BindGroup g_staticBindGroup;
 wgpu::BindGroupLayout g_uniformBindGroupLayout;
 wgpu::BindGroup g_uniformBindGroup;
+wgpu::BindGroup g_multiviewUniformBindGroup;
 
 // for imgui debug
 AuroraStats g_stats{};
 uint32_t g_drawCallCount = 0;
 uint32_t g_mergedDrawCallCount = 0;
+StagingStats g_stagingStats;
+MergeBreakCounts g_mergeBreaks{};
+MergeBreakCounts g_sealedMergeBreaks{};
+std::atomic<bool> g_countMergeBreaks{false};
 
 using CommandList = std::vector<Command>;
 struct RenderPass {
@@ -221,6 +232,9 @@ static std::atomic_bool g_stereoSkipCopyClears{true};
 // Replays each eye in as few render passes as its clears allow (eye_pass_plan.hpp) rather than one
 // per recorded pass. Same image, fewer tile loads and stores.
 static std::atomic_bool g_stereoSinglePassEyes{true};
+// GXState::deindexVertices and nativeVertexInputRequested, latched in begin_frame_impl.
+static std::atomic_bool g_gxDeindexVertices{false};
+static std::atomic_bool g_gxNativeVertexInput{false};
 // foveation::Level of the immersive eyes.
 static std::atomic_uint32_t g_stereoFoveation{0};
 
@@ -236,10 +250,31 @@ void set_stereo_single_pass_eyes(bool value) noexcept {
   g_stereoSinglePassEyes.store(value, std::memory_order_relaxed);
 }
 bool get_stereo_single_pass_eyes() noexcept { return g_stereoSinglePassEyes.load(std::memory_order_relaxed); }
+void set_gx_deindex_vertices(bool value) noexcept { g_gxDeindexVertices.store(value, std::memory_order_relaxed); }
+bool get_gx_deindex_vertices() noexcept { return g_gxDeindexVertices.load(std::memory_order_relaxed); }
+void set_gx_native_vertex_input(bool value) noexcept { g_gxNativeVertexInput.store(value, std::memory_order_relaxed); }
+bool get_gx_native_vertex_input() noexcept { return g_gxNativeVertexInput.load(std::memory_order_relaxed); }
 void set_stereo_foveation(uint32_t level) noexcept {
   g_stereoFoveation.store(level, std::memory_order_relaxed);
 }
 uint32_t get_stereo_foveation() noexcept { return g_stereoFoveation.load(std::memory_order_relaxed); }
+
+namespace stereo_multiview {
+namespace {
+std::atomic_bool g_multiviewSupported{false};
+std::atomic_bool g_multiviewRequested{true};
+} // namespace
+void set_supported(bool supported) noexcept { g_multiviewSupported.store(supported, std::memory_order_relaxed); }
+bool supported() noexcept { return g_multiviewSupported.load(std::memory_order_relaxed); }
+void set_requested(bool requested) noexcept { g_multiviewRequested.store(requested, std::memory_order_relaxed); }
+bool requested() noexcept { return g_multiviewRequested.load(std::memory_order_relaxed); }
+bool usable(uint32_t leftWidth, uint32_t leftHeight, uint32_t rightWidth, uint32_t rightHeight,
+            uint32_t sampleCount) noexcept {
+  // Only the planned eye (render_eye_planned) renders through multiview.
+  return kApiAvailable && supported() && requested() && get_stereo_single_pass_eyes() && sampleCount <= 1 &&
+         leftWidth == rightWidth && leftHeight == rightHeight && leftWidth != 0 && leftHeight != 0;
+}
+} // namespace stereo_multiview
 
 // The fixed virtual screen orthographic draws are placed on during immersive
 // replay, in game world units. Written from the settings overlay and read by
@@ -331,6 +366,8 @@ struct LateStereoUniform {
   Range current;
   Range previous;
   std::array<Range, AURORA_STEREO_EYE_COUNT> eyes;
+  // Both eyes take `current` as it is (prepare_stereo_replay_uniforms, the shared pair).
+  bool shared = false;
 };
 struct LateStereoData {
   std::vector<LateStereoUniform> uniforms;
@@ -352,6 +389,8 @@ void set_stereo_local_player_count(uint32_t count) noexcept {
 }
 
 struct SealedFrameData {
+  depth_peek::FrameMapping depthMapping;
+  DebugFrameData debug;
   std::vector<RenderPass> passes;
   LateStereoData stereo;
   uint32_t localPlayerCount = 1;
@@ -377,6 +416,52 @@ static std::atomic_bool g_inOffscreen{false};
 static std::optional<RenderPass> g_suspendedEfbPass;
 static Viewport g_suspendedEfbViewport;
 static ClipRect g_suspendedEfbScissor;
+// Prefix referenced by a suspended EFB pass. Preserve its offsets across an
+// offscreen split, without rendering it before the bake it may sample finishes.
+static StagingSizes g_suspendedEfbBytes{};
+static constexpr StagingSizes PhysicalStagingCapacity{
+    VertexBufferSize, UniformBufferSize, IndexBufferSize, StorageBufferSize};
+static StagingSizes g_stagingCapacity = PhysicalStagingCapacity;
+static uint64_t g_stagingEpoch = 0;
+static uint64_t g_stagingSplitCount = 0;
+static StagingSizes g_stagingHighWater{};
+
+StagingSizes staging_usage() noexcept {
+  return {g_verts.size(), g_uniforms.size(), g_indices.size(), g_storage.size()};
+}
+StagingSizes staging_high_water() noexcept { return g_stagingHighWater; }
+uint64_t staging_epoch() noexcept { return g_stagingEpoch; }
+uint64_t staging_split_count() noexcept { return g_stagingSplitCount; }
+uint64_t staging_uniform_bytes(uint64_t bytes) {
+  return staging_padded(bytes, g_cachedLimits.minUniformBufferOffsetAlignment);
+}
+uint64_t staging_storage_bytes(uint64_t bytes) {
+  return staging_padded(bytes, g_cachedLimits.minStorageBufferOffsetAlignment);
+}
+void set_staging_capacity_limits_for_testing(const StagingSizes& limits) {
+  for (unsigned i = 0; i < limits.size(); ++i) {
+    if (limits[i] > PhysicalStagingCapacity[i])
+      throw StagingCapacityError("Test staging capacity exceeds physical buffer");
+  }
+  g_stagingCapacity = limits;
+  g_stagingHighWater = {};
+}
+bool staging_has_space(const StagingSizes& demand) {
+  // Async readback preparation runs in the worker's noexcept seal prologue.
+  // Reserve all 32 slots plus the uniform binding's trailing window: end_batch_impl pads 2 * MaxUniformSize, since a
+  // multiview pass binds a draw's pair of eye uniforms as one range.
+  const StagingSizes tail{0, 2 * gx::MaxUniformSize + efb_ram::MaxAsyncReadbackSlots * staging_uniform_bytes(48), 0, 0};
+  const StagingSizes retained = g_suspendedEfbPass ? g_suspendedEfbBytes : StagingSizes{};
+  if (!staging_fits(retained, demand, tail, g_stagingCapacity))
+    throw StagingCapacityError("GPU operation exceeds staging capacity including retained EFB data");
+  return staging_fits(staging_usage(), demand, tail, g_stagingCapacity);
+}
+void ensure_staging_space(const StagingSizes& demand) {
+  if (staging_has_space(demand)) return;
+  split_staging_batch();
+  if (!staging_has_space(demand))
+    throw StagingCapacityError("GPU operation still exceeds staging capacity after submission");
+}
 
 static void discard_suspended_efb_pass() noexcept {
   if (g_suspendedEfbPass) {
@@ -401,7 +486,8 @@ static size_t g_recordingSnapshotSlot = 0;
 static TextureHandle new_resolve_source_snapshot(wgpu::Extent3D size, wgpu::TextureFormat format) noexcept {
   const wgpu::TextureDescriptor textureDescriptor{
       .label = "GX Copy Source Snapshot",
-      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc | wgpu::TextureUsage::CopyDst,
+      .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopySrc |
+               wgpu::TextureUsage::CopyDst,
       .dimension = wgpu::TextureDimension::e2D,
       .size = size,
       .format = format,
@@ -542,7 +628,7 @@ static inline void push_command(CommandType type, const Command::Data& data) {
   g_renderPasses[g_currentRenderPass].commands.push_back({
       .type = type,
 #ifdef AURORA_GFX_DEBUG_GROUPS
-      .debugGroupStack = g_debugGroupStack,
+      .debugGroupStack = g_debugFrame.groups,
 #endif
       .data = data,
   });
@@ -602,6 +688,7 @@ void set_scissor(const ClipRect& cmd) noexcept {
 template <>
 void push_draw_command(clear::DrawData data) {
   if (data.uniformRange.size == 0) {
+    ensure_staging_space({0, staging_uniform_bytes(16), 0, 0});
     const std::array clearUniform{
         std::clamp(data.depth, 0.f, 1.f),
         0.f,
@@ -628,6 +715,7 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
     Log.warn("Dropping resolve pass without an active render pass");
     return;
   }
+  ensure_staging_space({0, 2 * staging_uniform_bytes(48), 0, 0});
   auto& prevPass = g_renderPasses[g_currentRenderPass];
   const auto targetWidth = static_cast<int32_t>(prevPass.targetSize.width);
   const auto targetHeight = static_cast<int32_t>(prevPass.targetSize.height);
@@ -660,7 +748,7 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
     sourceRect = {srcLeft, srcTop, std::max(srcRight - srcLeft, 1.0f), std::max(srcBottom - srcTop, 1.0f)};
   }
   prevPass.resolveTarget = std::move(texture);
-  prevPass.requireReadyPipelines = persistentCopy;
+  prevPass.requireReadyPipelines |= persistentCopy;
   prevPass.resolveRect = rect;
   prevPass.resolveSourceRect = sourceRect;
   prevPass.resolveFormat = resolveFormat;
@@ -760,6 +848,16 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
             .clearDepth = clearDepth,
             .stereoStencil = true,
         }) : 0,
+        .multiviewPipeline = aurora::stereo_frame_provider_active() && stereo_multiview::supported()
+            ? pipeline_ref(clear::PipelineConfig{
+                  .msaaSamples = msaaSamples,
+                  .clearColor = clearColor,
+                  .clearAlpha = clearAlpha,
+                  .clearDepth = clearDepth,
+                  .stereoStencil = true,
+                  .multiview = true,
+              })
+            : 0,
         .color =
             wgpu::Color{
                 .r = clearColorValue.x(),
@@ -883,6 +981,7 @@ void begin_offscreen(uint32_t width, uint32_t height) {
   if (!g_inOffscreen) {
     auto& currentPass = g_renderPasses[g_currentRenderPass];
     if (!currentPass.resolveTarget) {
+      g_suspendedEfbBytes = staging_usage();
       g_suspendedEfbPass = std::move(currentPass);
       g_renderPasses.pop_back();
       --g_currentRenderPass;
@@ -1126,6 +1225,22 @@ void initialize() {
         .entries = entries.data(),
     };
     g_uniformBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
+    // A multiview draw's pair of eye uniforms, bound from the first's offset (gfx/stereo_multiview.hpp);
+    // end_batch_impl pads the staged uniforms so the pair stays within the buffer.
+    const std::array multiviewEntries{
+        wgpu::BindGroupEntry{
+            .binding = 0,
+            .buffer = g_uniformBuffer,
+            .size = 2 * gx::MaxUniformSize,
+        },
+    };
+    const wgpu::BindGroupDescriptor multiviewDescriptor{
+        .label = "Multiview uniform bind group",
+        .layout = g_uniformBindGroupLayout,
+        .entryCount = multiviewEntries.size(),
+        .entries = multiviewEntries.data(),
+    };
+    g_multiviewUniformBindGroup = g_device.CreateBindGroup(&multiviewDescriptor);
   }
 
   gx::initialize();
@@ -1169,9 +1284,12 @@ void shutdown() {
   g_offscreenCache.clear();
   g_offscreenColor = {};
   g_offscreenDepth = {};
+  gx::geometry_cache::clear();
+  detail::shutdown_geometry_buffer();
   g_staticBindGroup = {};
   g_staticBindGroupLayout = {};
   g_uniformBindGroup = {};
+  g_multiviewUniformBindGroup = {};
   g_uniformBindGroupLayout = {};
   g_inOffscreen = false;
   g_frameIndex = UINT32_MAX;
@@ -1187,7 +1305,8 @@ void map_staging_buffer() {
   g_stagingBuffers[currentStagingBuffer].MapAsync(
       wgpu::MapMode::Write, 0, StagingBufferSize, wgpu::CallbackMode::AllowSpontaneous,
       [generation](wgpu::MapAsyncStatus status, wgpu::StringView message) {
-        const auto result = status == wgpu::MapAsyncStatus::Success ? BufferMapState::Mapped : BufferMapState::Unmapped;
+        const auto result = status == wgpu::MapAsyncStatus::Success
+            ? BufferMapState::Mapped : BufferMapState::Unmapped;
         if (!s_mappingState.complete(generation, result)) return;
         if (status == wgpu::MapAsyncStatus::CallbackCancelled || status == wgpu::MapAsyncStatus::Aborted) {
           Log.warn("Buffer mapping {}: {}", magic_enum::enum_name(status), message);
@@ -1198,7 +1317,7 @@ void map_staging_buffer() {
       });
 }
 
-static bool begin_frame_impl(bool clearEfb) {
+static bool begin_frame_impl(bool clearEfb, bool capacityResume = false) {
   ZoneScoped;
   {
     ZoneScopedN("Wait for buffer map");
@@ -1225,6 +1344,7 @@ static bool begin_frame_impl(bool clearEfb) {
       s_mappingState.wait_for_progress();
     }
   }
+  ++g_stagingEpoch;
   g_recordingSnapshotSlot = currentStagingBuffer;
   size_t bufferOffset = 0;
   const auto& stagingBuf = g_stagingBuffers[currentStagingBuffer];
@@ -1251,11 +1371,23 @@ static bool begin_frame_impl(bool clearEfb) {
 
   g_drawCallCount = 0;
   g_mergedDrawCallCount = 0;
+  g_mergeBreaks = {};
+  // The resolved vertex layout is part of every shader config, so the switch applies to whole frames and
+  // invalidates the pipeline-state memo like a register write would.
+  if (const bool deindex = g_gxDeindexVertices.load(std::memory_order_relaxed);
+      gx::g_gxState.deindexVertices != deindex) {
+    gx::g_gxState.deindexVertices = deindex;
+    gx::g_gxState.pipelineStateGeneration = gx::next_gx_state_epoch();
+    gx::g_gxState.stateDirty = true;
+  }
+  // Per list, not per shader config: a cached list resolved either way keeps its own key, so no re-resolution.
+  gx::g_gxState.nativeVertexInputRequested = g_gxNativeVertexInput.load(std::memory_order_relaxed);
+  gx::geometry_cache::begin_frame(g_frameIndex);
   if (clearEfb) {
     gx::begin_frame_interpolation();
   }
   discard_suspended_efb_pass();
-  webgpu::clear_present_source_override();
+  if (!capacityResume) webgpu::clear_present_source_override();
 
   push_render_pass(RenderPass{});
   set_efb_targets(g_renderPasses[0]);
@@ -1286,6 +1418,9 @@ bool resume_frame() { return begin_frame_impl(false); }
 void abort_frame() noexcept {
   efb_ram::cancel();
   efb_ram::abort_async();
+  // Records queued for the geometry buffer never reach it: forget their entries too.
+  detail::drop_geometry_uploads();
+  gx::geometry_cache::uploads_dropped();
   g_verts.release();
   g_uniforms.release();
   g_uniformUploadDestination = nullptr;
@@ -1310,6 +1445,10 @@ void abort_frame() noexcept {
   g_inOffscreen = false;
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
+  }
+  // The animated wheel's copy (gx/native_wheel.hpp) was uploaded to this batch's storage as well.
+  for (auto& wheel : gx::nativeWheelArrays) {
+    wheel.uploaded = {};
   }
   webgpu::clear_present_source_override();
   end_pipeline_frame();
@@ -1403,6 +1542,13 @@ static stereo_replay::HudScreen stereo_window_screen() noexcept {
   };
 }
 
+void get_stereo_window_screen(float& halfWidth, float& halfHeight, float& distance) noexcept {
+  const auto screen = stereo_window_screen();
+  halfWidth = screen.halfWidth;
+  halfHeight = screen.halfHeight;
+  distance = screen.distance;
+}
+
 static stereo_replay::HudScreen stereo_hud_screen() noexcept {
   if (!g_stereoHudScreenEnabled.load(std::memory_order_relaxed)) {
     return {};
@@ -1429,8 +1575,11 @@ static void write_stereo_uniform(std::span<uint8_t> uniform, const gx::UniformRe
     const auto& viewFromScene = mirrored ? eye.viewFromSceneMirrored : eye.viewFromScene;
     std::memcpy(uniform.data() + layout.projectionOffset, &projection, sizeof(projection));
 
+    // A matrix only a texgen reads keeps the recorded camera, so a texture the game projects
+    // from it stays put on the surface while the head turns (gx::UniformReplayLayout).
+    const uint32_t eyeMatrixMask = layout.positionMatrixMask & ~layout.texgenMatrixMask;
     for (uint32_t matrix = 0; matrix < layout.positionMatrixCount; ++matrix) {
-      if ((layout.positionMatrixMask & (1u << matrix)) == 0) {
+      if ((eyeMatrixMask & (1u << matrix)) == 0) {
         continue;
       }
       const size_t offset = layout.positionOffset + matrix * sizeof(Mat3x4<float>);
@@ -1510,6 +1659,17 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
     return (!multiplayer || !layout.nativeEfbEffect) &&
            (layout.perspective || (hudScreen.valid() && !layout.nativeEfbEffect));
   };
+  // A multiview pass binds every GX draw's uniform as a pair the shader indexes by the view (ubuf_eyes[view],
+  // gx/shader.cpp to_multiview_source). A draw the eyes keep on its recorded transforms (a native EFB effect
+  // such as the shadow tint quad, 2D content the virtual screen does not claim, another player's draw) gets two
+  // copies of the uniform it recorded with, or the second view would read whatever follows that uniform. A
+  // frame prepared for the late replay does not know its eyes yet and stages the pairs whenever a multiview
+  // pass may draw it; a per-eye pass binding such a copy draws exactly what the mono uniform drew.
+  const bool sharedPairs =
+      stereoFrame.multiview || (history != nullptr && stereo_multiview::supported() && stereo_multiview::requested());
+  const auto sharedPairBytes = [&](const gx::DrawData& draw) noexcept -> size_t {
+    return sharedPairs ? static_cast<size_t>(draw.uniformRange.size) * AURORA_STEREO_EYE_COUNT : 0;
+  };
   size_t requiredBytes = 0;
   size_t efbPassCount = 0;
   size_t perspectiveDrawCount = 0;
@@ -1526,12 +1686,17 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
         const auto& vp = command.data.setViewport;
         allocationViewport = {vp.left, vp.top, vp.width, vp.height};
       }
-      if (command.type != CommandType::Draw || command.data.draw.type != ShaderType::GX ||
-          !replayed(command.data.draw.gx.uniformReplayLayout)) {
+      if (command.type != CommandType::Draw || command.data.draw.type != ShaderType::GX) {
         continue;
       }
       const auto& draw = command.data.draw.gx;
       const auto& layout = draw.uniformReplayLayout;
+      if (!replayed(layout)) {
+        if (pass.efbTarget) {
+          requiredBytes += sharedPairBytes(draw);
+        }
+        continue;
+      }
       if (layout.perspective) {
         ++perspectiveDrawCount;
       }
@@ -1540,6 +1705,7 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
       }
       if (multiplayer && !stereo_replay::replay_player_one_draw(allocationViewport, playerRegion, layout.perspective,
                                                                 layout.nativeEfbEffect)) {
+        requiredBytes += sharedPairBytes(draw);
         continue;
       }
       if (layout.perspective) {
@@ -1571,9 +1737,9 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
         replayHudScreenDrawCount);
   }
 
-  // end_batch_impl appends MaxUniformSize bytes after this for safe dynamic-offset reads.
+  // end_batch_impl appends 2 * MaxUniformSize bytes after this for safe dynamic-offset reads.
   if (requiredBytes > UniformBufferSize || g_uniforms.size() > UniformBufferSize - requiredBytes ||
-      g_uniforms.size() + requiredBytes > UniformBufferSize - gx::MaxUniformSize) {
+      g_uniforms.size() + requiredBytes > UniformBufferSize - 2 * gx::MaxUniformSize) {
     Log.warn("Skipping stereo replay: GX uniform buffer needs {} additional bytes ({} of {} already used)",
              requiredBytes, g_uniforms.size(), UniformBufferSize);
     return false;
@@ -1599,6 +1765,39 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
   // all read/modify/write operations in cached CPU memory before uploading.
   std::array<uint8_t, gx::MaxUniformSize> sourceUniform;
   std::array<uint8_t, gx::MaxUniformSize> eyeUniform;
+  // Bytes the late replay reads back at display time (history != nullptr).
+  const auto save = [&](const uint8_t* source, uint32_t size) -> Range {
+    if (size == 0)
+      return {};
+    const Range copy{static_cast<uint32_t>(history->sources.size()), size};
+    history->sources.resize(history->sources.size() + size);
+    std::memcpy(history->sources.data() + copy.offset, source, size);
+    return copy;
+  };
+  // The shared pair (see sharedPairs): two copies of the draw's recorded uniform, left to the late replay
+  // when the frame has one, like the eye uniforms are.
+  const auto stageSharedPair = [&](gx::DrawData& draw) {
+    if (!sharedPairs || draw.uniformRange.size == 0) {
+      return;
+    }
+    std::memcpy(sourceUniform.data(), g_uniforms.data() + draw.uniformRange.offset, draw.uniformRange.size);
+    LateStereoUniform* saved = nullptr;
+    if (history != nullptr) {
+      saved = &history->uniforms.emplace_back();
+      saved->shared = true;
+      saved->current = save(sourceUniform.data(), draw.uniformRange.size);
+    }
+    for (uint32_t eyeIndex = 0; eyeIndex < AURORA_STEREO_EYE_COUNT; ++eyeIndex) {
+      auto [uniform, range] = map_uniform(draw.uniformRange.size);
+      draw.stereoUniformRanges[eyeIndex] = range;
+      if (saved != nullptr) {
+        saved->eyes[eyeIndex] = range;
+      } else {
+        std::memcpy(uniform.data(), sourceUniform.data(), range.size);
+      }
+    }
+    draw.stereoPairShared = true;
+  };
   for (auto& pass : g_renderPasses) {
     pass.cockpitDepth = {};
     if (!pass.efbTarget) {
@@ -1609,16 +1808,20 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
         drawViewport = command.data.setViewport;
         continue;
       }
-      if (command.type != CommandType::Draw || command.data.draw.type != ShaderType::GX ||
-          !replayed(command.data.draw.gx.uniformReplayLayout)) {
+      if (command.type != CommandType::Draw || command.data.draw.type != ShaderType::GX) {
         continue;
       }
       auto& draw = command.data.draw.gx;
       const auto& layout = draw.uniformReplayLayout;
+      if (!replayed(layout)) {
+        stageSharedPair(draw);
+        continue;
+      }
       const stereo_replay::SubviewRect viewportRect{drawViewport.left, drawViewport.top, drawViewport.width,
                                                     drawViewport.height};
       if (multiplayer && !stereo_replay::replay_player_one_draw(viewportRect, playerRegion, layout.perspective,
                                                                 layout.nativeEfbEffect)) {
+        stageSharedPair(draw);
         continue;
       }
       // Pane-local HUD coordinates expand with P1. Shared race/pause overlays
@@ -1649,6 +1852,7 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
       // whose matrix disagrees keeps its recorded transforms instead of being
       // folded onto the screen from a shape the composition cannot represent.
       if (!layout.perspective && !stereo_replay::is_orthographic_projection(gameProjection)) {
+        stageSharedPair(draw);
         continue;
       }
       // Producer-side and one-shot, so a mirror-mode race can be confirmed from
@@ -1664,14 +1868,6 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
         saved->layout = layout;
         saved->viewport = drawViewport;
         saved->displayRegion = uniformRegion;
-        const auto save = [&](const uint8_t* source, uint32_t size) -> Range {
-          if (size == 0)
-            return {};
-          const Range copy{static_cast<uint32_t>(history->sources.size()), size};
-          history->sources.resize(history->sources.size() + size);
-          std::memcpy(history->sources.data() + copy.offset, source, size);
-          return copy;
-        };
         saved->current = save(sourceUniform.data(), draw.uniformRange.size);
         saved->previous = save(g_uniforms.data() + draw.previousUniformRange.offset, draw.previousUniformRange.size);
       }
@@ -1701,7 +1897,7 @@ static bool prepare_stereo_replay_uniforms(const StereoReplayFrame& stereoFrame,
 static bool end_batch_impl(const wgpu::CommandEncoder& cmd, bool advanceFrame,
                            const StereoReplayFrame* stereoFrame = nullptr) {
   ZoneScoped;
-  ASSERT(!g_inOffscreen, "end_frame called while offscreen rendering is active");
+  ASSERT(!advanceFrame || !g_inOffscreen, "end_frame called while offscreen rendering is active");
   if (advanceFrame) {
     gx::finalize_frame_interpolation();
   } else {
@@ -1722,7 +1918,10 @@ static bool end_batch_impl(const wgpu::CommandEncoder& cmd, bool advanceFrame,
   } else {
     g_pendingLateStereo = {};
   }
-  g_uniforms.append_zeroes(gx::MaxUniformSize); // Pad the end of the buffer
+  // Pad the end of the buffer: a dynamic offset binds MaxUniformSize bytes, a multiview pair twice that.
+  g_uniforms.append_zeroes(2 * gx::MaxUniformSize);
+  const auto used = staging_usage();
+  for (unsigned i = 0; i < used.size(); ++i) g_stagingHighWater[i] = std::max(g_stagingHighWater[i], used[i]);
   uint64_t bufferOffset = 0;
   const auto writeBuffer = [&](ByteBuffer& buf, wgpu::Buffer& out, uint64_t size, std::string_view label) {
     const auto writeSize = buf.size(); // Only need to copy this many bytes
@@ -1743,9 +1942,21 @@ static bool end_batch_impl(const wgpu::CommandEncoder& cmd, bool advanceFrame,
   s_mappingState.reset();
   g_stats.drawCallCount = g_drawCallCount;
   g_stats.mergedDrawCallCount = g_mergedDrawCallCount;
+  g_sealedMergeBreaks = g_mergeBreaks;
+  // The geometry cache's new records ride in the vertex staging (its region starts the staging buffer) and are
+  // copied on to the persistent buffer here, before the frame's passes that read them.
+  detail::encode_geometry_uploads(cmd, g_stagingBuffers[currentStagingBuffer]);
+  gx::geometry_cache::uploads_encoded();
   g_stats.lastVertSize = writeBuffer(g_verts, g_vertexBuffer, VertexBufferSize, "Vertex");
   g_stats.lastUniformSize = writeBuffer(g_uniforms, g_uniformBuffer, UniformBufferSize, "Uniform");
   g_stats.lastIndexSize = writeBuffer(g_indices, g_indexBuffer, IndexBufferSize, "Index");
+  // Only this thread raises them; the fpslog takes them with an exchange.
+  if (g_stats.lastVertSize > g_stagingStats.peakVertexBytes.load(std::memory_order_relaxed)) {
+    g_stagingStats.peakVertexBytes.store(g_stats.lastVertSize, std::memory_order_relaxed);
+  }
+  if (g_stats.lastIndexSize > g_stagingStats.peakIndexBytes.load(std::memory_order_relaxed)) {
+    g_stagingStats.peakIndexBytes.store(g_stats.lastIndexSize, std::memory_order_relaxed);
+  }
   g_stats.lastStorageSize = writeBuffer(g_storage, g_storageBuffer, StorageBufferSize, "Storage");
   if constexpr (UseTextureBuffer) {
     g_stats.lastTextureUploadSize = g_textureUpload.size();
@@ -1773,6 +1984,10 @@ static bool end_batch_impl(const wgpu::CommandEncoder& cmd, bool advanceFrame,
   for (auto& array : gx::g_gxState.arrays) {
     array.cachedRange = {};
   }
+  // The animated wheel's copy (gx/native_wheel.hpp) was uploaded to this batch's storage as well.
+  for (auto& wheel : gx::nativeWheelArrays) {
+    wheel.uploaded = {};
+  }
   end_pipeline_frame();
   if (advanceFrame) {
     ++g_frameIndex;
@@ -1787,6 +2002,63 @@ bool end_frame(const wgpu::CommandEncoder& cmd, const StereoReplayFrame& stereoF
 }
 
 void end_batch(const wgpu::CommandEncoder& cmd) { (void)end_batch_impl(cmd, false); }
+
+void split_staging_batch() {
+  // Never called under the decoder's renderer lock: the worker needs that lock
+  // to reach DONE. FIFO admission yields its unconsumed command first.
+  aurora::wait_for_frame_worker();
+  std::lock_guard gpuLock(aurora::renderer_gpu_mutex());
+  if (!has_current_render_pass())
+    throw StagingCapacityError("Cannot split staging outside an active render pass");
+  gx::mark_frame_interpolation_replay_unsafe();
+  const bool offscreen = g_inOffscreen;
+  const auto viewport = g_cachedViewport;
+  const auto scissor = g_cachedScissor;
+  const auto renderViewport = gx::g_gxState.renderViewport;
+  const auto renderScissor = gx::g_gxState.renderScissor;
+  const auto& active = g_renderPasses[g_currentRenderPass];
+  RenderPass continuation{
+      .colorView = active.colorView, .resolveView = active.resolveView,
+      .depthView = active.depthView, .copySourceTexture = active.copySourceTexture,
+      .copySourceView = active.copySourceView, .copySourceDepthView = active.copySourceDepthView,
+      .targetSize = active.targetSize, .msaaSamples = active.msaaSamples,
+      .clearColor = false, .clearDepth = false,
+      .requireReadyPipelines = active.requireReadyPipelines || offscreen,
+  };
+  auto suspended = std::move(g_suspendedEfbPass);
+  g_suspendedEfbPass.reset();
+  std::array<std::vector<uint8_t>, 4> retained;
+  std::array<ByteBuffer*, 4> buffers{&g_verts, &g_uniforms, &g_indices, &g_storage};
+  if (suspended) {
+    for (unsigned i = 0; i < buffers.size(); ++i) {
+      if (g_suspendedEfbBytes[i])
+        retained[i].assign(buffers[i]->data(), buffers[i]->data() + g_suspendedEfbBytes[i]);
+    }
+  }
+  auto encoder = g_device.CreateCommandEncoder();
+  end_batch(encoder);
+  render(encoder);
+  aurora::submit_staging_commands(encoder.Finish());
+  after_submit();
+  if (!begin_frame_impl(false, true))
+    throw StagingCapacityError("Staging remap failed after capacity submission");
+  recycle_render_passes(g_renderPasses);
+  push_render_pass(std::move(continuation));
+  g_currentRenderPass = 0;
+  g_suspendedEfbPass = std::move(suspended);
+  for (unsigned i = 0; i < buffers.size(); ++i) {
+    if (!retained[i].empty()) buffers[i]->append(retained[i].data(), retained[i].size());
+  }
+  g_inOffscreen = offscreen;
+  g_cachedViewport = viewport;
+  g_cachedScissor = scissor;
+  gx::g_gxState.renderViewport = renderViewport;
+  gx::g_gxState.renderScissor = renderScissor;
+  gx::g_gxState.stateDirty = true;
+  push_command(CommandType::SetViewport, Command::Data{.setViewport = viewport});
+  push_command(CommandType::SetScissor, Command::Data{.setScissor = scissor});
+  ++g_stagingSplitCount;
+}
 
 uint32_t current_frame() noexcept { return g_frameIndex; }
 
@@ -1822,6 +2094,9 @@ struct RenderInvocation {
   int32_t interpolatedFrame = -1;
   uint32_t stereoEye = UINT32_MAX;
   const ReplayTarget* target = nullptr;
+  // Both eyes at once (gfx/stereo_multiview.hpp): target holds the views of both layers, stereoEye is 0
+  // so the draws bind the first of their pair of eye uniforms, and they take their multiview pipelines.
+  bool multiview = false;
   ClipRect replaySourceRegion{};
   uint32_t localPlayerCount = 1;
   // Inclusive index of the last pass to replay; -1 replays every pass.
@@ -1849,6 +2124,12 @@ struct RenderInvocation {
   const StereoReplayFrame* windowFrame = nullptr;
   stereo_replay::HudScreen windowScreen{};
   bool* windowDrawn = nullptr;
+  // The debug groups and markers of the passes being replayed: a sealed frame's own (seal_frame detaches them with
+  // the passes), else the producer's.
+  DebugFrameData* debugFrame = &g_debugFrame;
+  // How the depth snapshot maps onto the logical frame, captured at seal (depth_peek::capture_frame_mapping); null
+  // captures it now, for the producer's own passes.
+  const depth_peek::FrameMapping* depthMapping = nullptr;
 };
 
 static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vector<RenderPass>& passes, u32 idx,
@@ -1860,49 +2141,83 @@ static void render_eye_planned(std::vector<RenderPass>& renderPasses, wgpu::Comm
                                const RenderInvocation& invocation, const eye_pass_plan::Plan& plan) {
   const ReplayTarget& target = *invocation.target;
   const bool stereoStencil = target.depthFormat == wgpu::TextureFormat::Depth24PlusStencil8;
-  const GpuTimingCategory timingCategory =
-      invocation.stereoEye == 0 ? GpuTimingCategory::EyeLeft : GpuTimingCategory::EyeRight;
+  const GpuTimingCategory timingCategory = invocation.multiview       ? GpuTimingCategory::Eyes
+                                          : invocation.stereoEye == 0 ? GpuTimingCategory::EyeLeft
+                                                                      : GpuTimingCategory::EyeRight;
   // Foveated only as a single render pass: loading a finished eye back under a density map costs a
   // full tile load per split, which is what made foveation a net loss in DolphinXR.
   const wgpu::TextureView& colorView =
       target.foveatedColorView && plan.renderPasses == 1 ? target.foveatedColorView : target.colorView;
+  // Only a later render pass of this eye (a split for a partial clear) ever loads the eye's depth and
+  // stencil back: the cockpit and the window mask draw inside the last pass, the compositor gets colour
+  // alone. So the last pass discards them, which on a tiled GPU saves writing every tile's depth out
+  // (a Luigi Circuit race on the Quest 3: both eyes about 7.1 -> 6.6 ms at the same draw count).
+  size_t lastBegin = 0;
+  size_t firstBegin = SIZE_MAX;
+  for (size_t i = 0; i < plan.steps.size(); ++i) {
+    if (plan.steps[i].begin) {
+      lastBegin = i;
+      firstBegin = std::min(firstBegin, i);
+    }
+  }
   wgpu::RenderPassEncoder pass;
-  for (const auto& step : plan.steps) {
+  for (size_t stepIndex = 0; stepIndex < plan.steps.size(); ++stepIndex) {
+    const auto& step = plan.steps[stepIndex];
     const auto& passInfo = renderPasses[step.pass];
     if (step.begin) {
       if (pass) {
         pass.End();
       }
+      const wgpu::StoreOp depthStencilStore =
+          stepIndex == lastBegin ? wgpu::StoreOp::Discard : wgpu::StoreOp::Store;
+      // The eye texture is reused from frame to frame, and a rate-mapped eye's previous image is laid
+      // out by another frame's map: its first render pass starts from a cleared eye instead.
+      const bool clearMapped = target.rateMap && stepIndex == firstBegin;
+      const bool clearColor = step.clearColor || clearMapped;
+      const bool clearDepth = step.clearDepth || clearMapped;
+      const bool clearStencil = step.clearStencil || clearMapped;
+      const Vec4<float> clearColorValue =
+          step.clearColor ? passInfo.clearColorValue : Vec4<float>{0.f, 0.f, 0.f, 1.f};
+      const float clearDepthValue = step.clearDepth ? passInfo.clearDepthValue : (gx::UseReversedZ ? 0.f : 1.f);
       const wgpu::RenderPassColorAttachment colorAttachment{
           .view = colorView,
           .resolveTarget = target.resolveView,
-          .loadOp = step.clearColor ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
+          .loadOp = clearColor ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
           .storeOp = wgpu::StoreOp::Store,
           .clearValue =
               {
-                  .r = passInfo.clearColorValue.x(),
-                  .g = passInfo.clearColorValue.y(),
-                  .b = passInfo.clearColorValue.z(),
-                  .a = passInfo.clearColorValue.w(),
+                  .r = clearColorValue.x(),
+                  .g = clearColorValue.y(),
+                  .b = clearColorValue.z(),
+                  .a = clearColorValue.w(),
               },
       };
       const wgpu::RenderPassDepthStencilAttachment depthStencilAttachment{
           .view = target.depthView,
-          .depthLoadOp = step.clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
-          .depthStoreOp = wgpu::StoreOp::Store,
-          .depthClearValue = passInfo.clearDepthValue,
-          .stencilLoadOp = stereoStencil ? (step.clearStencil ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load)
+          .depthLoadOp = clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
+          .depthStoreOp = depthStencilStore,
+          .depthClearValue = clearDepthValue,
+          .stencilLoadOp = stereoStencil ? (clearStencil ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load)
                                          : wgpu::LoadOp::Undefined,
-          .stencilStoreOp = stereoStencil ? wgpu::StoreOp::Store : wgpu::StoreOp::Undefined,
+          .stencilStoreOp = stereoStencil ? depthStencilStore : wgpu::StoreOp::Undefined,
           .stencilClearValue = 0,
       };
-      const wgpu::RenderPassDescriptor renderPassDescriptor{
+      wgpu::RenderPassDescriptor renderPassDescriptor{
           .label = render_pass_label(step.pass),
           .colorAttachmentCount = 1,
           .colorAttachments = &colorAttachment,
           .depthStencilAttachment = &depthStencilAttachment,
+          // Dawn writes these outside the render pass instance, so a multiview pass takes one query each.
           .timestampWrites = gpu_timing_pass(timingCategory),
       };
+#if defined(WGPU_DAWN_RENDER_PASS_MULTIVIEW_INIT)
+      // Both layers of the eye targets at once (gfx/stereo_multiview.hpp).
+      wgpu::DawnRenderPassMultiview multiview{};
+      multiview.viewMask = stereo_multiview::kViewMask;
+      if (invocation.multiview) {
+        renderPassDescriptor.nextInChain = &multiview;
+      }
+#endif
       pass = cmd.BeginRenderPass(&renderPassDescriptor);
     } else {
       // Carry on from the state a fresh render pass starts in: render_pass_impl assumes the whole eye
@@ -1922,13 +2237,22 @@ static void render_eye_planned(std::vector<RenderPass>& renderPasses, wgpu::Comm
   // The cockpit that no virtual-screen draw brought in goes over the finished world here rather than
   // in a render pass of its own (render_stereo_eye's fallback), which would load the eye back.
   if (invocation.cockpitFrame != nullptr && !*invocation.cockpitDrawn) {
-    cockpit::render(*invocation.cockpitEncoder, *invocation.cockpitFrame, invocation.stereoEye,
-                    invocation.cockpitDepth, &pass);
+    if (invocation.multiview) {
+      cockpit::render_multiview(*invocation.cockpitEncoder, *invocation.cockpitFrame, invocation.cockpitDepth,
+                                &pass);
+    } else {
+      cockpit::render(*invocation.cockpitEncoder, *invocation.cockpitFrame, invocation.stereoEye,
+                      invocation.cockpitDepth, &pass);
+    }
     *invocation.cockpitDrawn = true;
   }
   // Last of all, over everything the eye draws, in the same render pass.
   if (invocation.windowFrame != nullptr && !*invocation.windowDrawn) {
-    window_mask::draw(pass, *invocation.windowFrame, invocation.stereoEye, invocation.windowScreen);
+    if (invocation.multiview) {
+      window_mask::draw_multiview(pass, *invocation.windowFrame, invocation.windowScreen);
+    } else {
+      window_mask::draw(pass, *invocation.windowFrame, invocation.stereoEye, invocation.windowScreen);
+    }
     *invocation.windowDrawn = true;
   }
   pass.End();
@@ -1940,15 +2264,16 @@ static void finish_render_impl(std::vector<RenderPass>& renderPasses, const Rend
   }
 
 #if defined(AURORA_GFX_DEBUG_GROUPS)
-  if (invocation.finalize && !g_debugGroupStack.empty()) {
-    for (auto& it : std::ranges::reverse_view(g_debugGroupStack)) {
-      Log.warn("Debug group was not popped at end of frame: {}", it);
+  auto& debugFrame = *invocation.debugFrame;
+  if (invocation.finalize && !debugFrame.groups.empty()) {
+    for (auto it = debugFrame.groups.rbegin(); it != debugFrame.groups.rend(); ++it) {
+      Log.warn("Debug group was not popped at end of frame: {}", *it);
     }
-    g_debugGroupStack.clear();
+    debugFrame.groups.clear();
   }
 
-  if (invocation.finalize && g_debugMarkers.size() > 0) {
-    g_debugMarkers.clear();
+  if (invocation.finalize && debugFrame.markers.size() > 0) {
+    debugFrame.markers.clear();
   }
 #endif
 }
@@ -1966,6 +2291,7 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
   // Eye textures are reused; discard the previous frame's mask, then retain it
   // across guest passes even if the HUD clears or replaces guest depth.
   bool stencilInitialized = false;
+  bool rateMappedEyeBegun = false;
   for (u32 i = 0; i < renderPasses.size(); ++i) {
     const auto& passInfo = renderPasses[i];
     if (invocation.replayLastPass >= 0 && i > static_cast<u32>(invocation.replayLastPass)) {
@@ -2003,18 +2329,26 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
     const auto colorView = overrideTarget ? invocation.target->colorView : passInfo.colorView;
     const auto resolveView = overrideTarget ? invocation.target->resolveView : passInfo.resolveView;
     const auto depthView = overrideTarget ? invocation.target->depthView : passInfo.depthView;
+    // A rate-mapped eye starts from a cleared eye, as render_eye_planned's does.
+    const bool clearMapped = overrideTarget && invocation.target->rateMap && !std::exchange(rateMappedEyeBegun, true);
+    const bool clearColor = (passInfo.clearColor && !dropCopyClear) || clearMapped;
+    const bool clearDepth = (passInfo.clearDepth && !dropCopyClear) || clearMapped;
+    const Vec4<float> clearColorValue =
+        passInfo.clearColor && !dropCopyClear ? passInfo.clearColorValue : Vec4<float>{0.f, 0.f, 0.f, 1.f};
+    const float clearDepthValue =
+        passInfo.clearDepth && !dropCopyClear ? passInfo.clearDepthValue : (gx::UseReversedZ ? 0.f : 1.f);
     const std::array attachments{
         wgpu::RenderPassColorAttachment{
             .view = colorView,
             .resolveTarget = resolveView,
-            .loadOp = passInfo.clearColor && !dropCopyClear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
+            .loadOp = clearColor ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
             .storeOp = wgpu::StoreOp::Store,
             .clearValue =
                 {
-                    .r = passInfo.clearColorValue.x(),
-                    .g = passInfo.clearColorValue.y(),
-                    .b = passInfo.clearColorValue.z(),
-                    .a = passInfo.clearColorValue.w(),
+                    .r = clearColorValue.x(),
+                    .g = clearColorValue.y(),
+                    .b = clearColorValue.z(),
+                    .a = clearColorValue.w(),
                 },
         },
     };
@@ -2022,9 +2356,9 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
         invocation.target->depthFormat == wgpu::TextureFormat::Depth24PlusStencil8;
     const wgpu::RenderPassDepthStencilAttachment depthStencilAttachment{
         .view = depthView,
-        .depthLoadOp = passInfo.clearDepth && !dropCopyClear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
+        .depthLoadOp = clearDepth ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
         .depthStoreOp = wgpu::StoreOp::Store,
-        .depthClearValue = passInfo.clearDepthValue,
+        .depthClearValue = clearDepthValue,
         .stencilLoadOp = stereoStencil ? (stencilInitialized ? wgpu::LoadOp::Load : wgpu::LoadOp::Clear) : wgpu::LoadOp::Undefined,
         .stencilStoreOp = stereoStencil ? wgpu::StoreOp::Store : wgpu::StoreOp::Undefined,
         .stencilClearValue = 0,
@@ -2047,7 +2381,9 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
     pass.End();
 
     if (invocation.finalize && invocation.captureDepth && i == renderPasses.size() - 1) {
-      depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView, passInfo.targetSize, passInfo.msaaSamples);
+      depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView, passInfo.targetSize, passInfo.msaaSamples,
+                                        invocation.depthMapping != nullptr ? *invocation.depthMapping
+                                                                           : depth_peek::capture_frame_mapping());
     }
 
     if (passInfo.resolveTarget && invocation.encodeResolves) {
@@ -2120,6 +2456,7 @@ static void render_impl(std::vector<RenderPass>& renderPasses, wgpu::CommandEnco
 }
 
 void seal_frame(SealedFrame& out) noexcept {
+  out.data().depthMapping = depth_peek::capture_frame_mapping();
   ZoneScoped;
   // The encode that could still have been holding these has completed: the
   // producer joins the worker's DONE phase before it seals another frame.
@@ -2132,6 +2469,15 @@ void seal_frame(SealedFrame& out) noexcept {
   // capacity included, back to the producer.
   recycle_render_passes(passes);
   passes.swap(g_renderPasses);
+#ifdef AURORA_GFX_DEBUG_GROUPS
+  // Marker indices and unmatched-group warnings belong to these detached passes.
+  // The next producer frame must not modify strings still read by this encoder.
+  auto& debug = out.data().debug;
+  debug.groups.clear();
+  debug.markers.clear();
+  debug.groups.swap(g_debugFrame.groups);
+  debug.markers.swap(g_debugFrame.markers);
+#endif
   g_currentRenderPass = UINT32_MAX;
   out.data().windowScreen = stereo_window_screen();
 }
@@ -2144,6 +2490,8 @@ void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedF
                   .renderLastPass = nativeRenderLastPass,
                   .finalize = finalize,
                   .encodeTextureBakes = interpolatedFrame < 0,
+                  .debugFrame = &frame.data().debug,
+                  .depthMapping = &frame.data().depthMapping,
               });
 }
 
@@ -2173,6 +2521,15 @@ bool prepare_late_stereo_replay(SealedFrame& frame, wgpu::CommandEncoder& cmd, c
   auto* bytes = data.uploadBytes.data();
   weight = std::clamp(weight, 0.0f, 1.0f);
   for (const auto& saved : data.uniforms) {
+    if (saved.shared) {
+      // The recorded uniform for both eyes (prepare_stereo_replay_uniforms sharedPairs): nothing to
+      // interpolate or compose.
+      for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
+        std::memcpy(bytes + saved.eyes[eye].offset - data.uploadOffset, data.sources.data() + saved.current.offset,
+                    saved.current.size);
+      }
+      continue;
+    }
     // Interpolate once; both eyes share exactly the same scene sample.
     std::span<uint8_t> uniform{bytes + saved.eyes[0].offset - data.uploadOffset, saved.current.size};
     std::memcpy(uniform.data(), data.sources.data() + saved.current.offset, uniform.size());
@@ -2277,6 +2634,11 @@ static const eye_pass_plan::Plan& plan_eye_passes(const std::vector<RenderPass>&
 void render_stereo_eye(SealedFrame& frame, wgpu::CommandEncoder& cmd, const StereoReplayFrame& stereoFrame,
                        uint32_t eye, bool finalize) {
   CHECK(eye < AURORA_STEREO_EYE_COUNT, "invalid stereo eye {}", eye);
+  // A rate-mapped eye's passes take their map when they are begun: bound again here, so the replay
+  // built for this frame is drawn through this frame's map even if another was bound since.
+  if (const auto& target = stereoFrame.eyes[eye].target; target.rateMap) {
+    webgpu::rrm::bind(target.colorView, target.rateMap.get(), target.size.width, target.size.height);
+  }
   const auto displaySource = stereo_display_source(frame.data().passes);
   // GXCopyDisp publishes the frame and then clears the EFB for the next one.
   // The eye is a fresh per-frame attachment, not the reused EFB, so replaying
@@ -2320,6 +2682,8 @@ void render_stereo_eye(SealedFrame& frame, wgpu::CommandEncoder& cmd, const Ster
                   .windowFrame = stereoFrame.window ? &stereoFrame : nullptr,
                   .windowScreen = frame.data().windowScreen,
                   .windowDrawn = &windowDrawn,
+                  .debugFrame = &frame.data().debug,
+                  .depthMapping = &frame.data().depthMapping,
               });
   // A frame without a virtual-screen draw after its world still gets the
   // overlay, in a pass of its own over the finished eye. A planned eye draws it
@@ -2330,6 +2694,75 @@ void render_stereo_eye(SealedFrame& frame, wgpu::CommandEncoder& cmd, const Ster
   // Likewise the window's mask, which has to come after the cockpit.
   if (stereoFrame.window && !windowDrawn) {
     window_mask::render(cmd, stereoFrame, eye, frame.data().windowScreen);
+  }
+}
+
+void render_stereo_eyes_multiview(SealedFrame& frame, wgpu::CommandEncoder& cmd,
+                                  const StereoReplayFrame& stereoFrame, bool finalize) {
+  CHECK(stereoFrame.multiview && stereoFrame.multiviewColorView && stereoFrame.multiviewDepthView,
+        "multiview replay without layered eye targets");
+  const auto displaySource = stereo_display_source(frame.data().passes);
+  const int32_t lastPass = get_stereo_stop_at_display_copy() ? displaySource.lastDisplayCopyPass : -1;
+  cockpit::SceneDepth cockpitDepth{};
+  for (size_t i = 0; i < frame.data().passes.size(); ++i) {
+    if (lastPass >= 0 && i > static_cast<size_t>(lastPass)) {
+      break;
+    }
+    if (frame.data().passes[i].cockpitDepth.valid) {
+      cockpitDepth = frame.data().passes[i].cockpitDepth;
+    }
+  }
+  bool cockpitDrawn = false;
+  bool sceneDrawn = false;
+  bool windowDrawn = false;
+  const bool cockpitActive = stereoFrame.cockpit.active && cockpitDepth.valid;
+  const bool skipCopyClears = get_stereo_skip_copy_clears();
+  // The pair's target: both layers' views, the left eye's size (the eyes share one), no MSAA.
+  const ReplayTarget& left = stereoFrame.eyes[0].target;
+  const ReplayTarget target{
+      .colorView = stereoFrame.multiviewColorView,
+      .foveatedColorView = stereoFrame.multiviewFoveatedColorView,
+      .depthView = stereoFrame.multiviewDepthView,
+      .copySourceTexture = left.copySourceTexture,
+      .copySourceView = left.copySourceView,
+      .copySourceDepthView = left.copySourceDepthView,
+      .size = left.size,
+      .msaaSamples = 1,
+      .depthFormat = left.depthFormat,
+  };
+  const eye_pass_plan::Plan& plan = plan_eye_passes(frame.data().passes, lastPass, skipCopyClears);
+  render_impl(frame.data().passes, cmd,
+              RenderInvocation{
+                  .stereoEye = 0,
+                  .target = &target,
+                  .multiview = true,
+                  .replaySourceRegion = displaySource.region,
+                  .localPlayerCount = frame.data().localPlayerCount,
+                  .replayLastPass = lastPass,
+                  .finalize = finalize,
+                  .replayOnlyEfb = true,
+                  .skipCopyClears = skipCopyClears,
+                  .encodeTextureBakes = false,
+                  .encodeResolves = false,
+                  .captureDepth = false,
+                  .cockpitFrame = cockpitActive ? &stereoFrame : nullptr,
+                  .cockpitEncoder = &cmd,
+                  .cockpitDepth = cockpitDepth,
+                  .cockpitDrawn = &cockpitDrawn,
+                  .sceneDrawn = &sceneDrawn,
+                  .eyePlan = &plan,
+                  .windowFrame = stereoFrame.window ? &stereoFrame : nullptr,
+                  .windowScreen = frame.data().windowScreen,
+                  .windowDrawn = &windowDrawn,
+                  .debugFrame = &frame.data().debug,
+                  .depthMapping = &frame.data().depthMapping,
+              });
+  // As render_stereo_eye's fallbacks, in a multiview pass of their own over both layers.
+  if (cockpitActive && !cockpitDrawn) {
+    cockpit::render_multiview(cmd, stereoFrame, cockpitDepth);
+  }
+  if (stereoFrame.window && !windowDrawn) {
+    window_mask::render_multiview(cmd, stereoFrame, frame.data().windowScreen);
   }
 }
 
@@ -2381,6 +2814,10 @@ std::mutex g_gpuTimingMutex;
 std::array<uint64_t, static_cast<size_t>(GpuTimingCategory::Count)> g_gpuTimingTotalsNs{};
 uint64_t g_gpuTimingSpanNs = 0;
 uint32_t g_gpuTimingFrames = 0;
+// The window's longest frame (passes span) and its categories: one slow frame in a few seconds
+// does not show in the averages.
+uint64_t g_gpuTimingLongestSpanNs = 0;
+std::array<uint64_t, static_cast<size_t>(GpuTimingCategory::Count)> g_gpuTimingLongestNs{};
 uint32_t g_gpuTimingSkipped = 0;
 
 bool gpu_timing_create_slots() {
@@ -2503,6 +2940,7 @@ void gpu_timing_after_submit() noexcept {
         if (stamps != nullptr) {
           uint64_t first = UINT64_MAX;
           uint64_t last = 0;
+          std::array<uint64_t, static_cast<size_t>(GpuTimingCategory::Count)> frame{};
           for (uint32_t i = 0; i < pairs; ++i) {
             const uint64_t begin = stamps[2 * i];
             const uint64_t end = stamps[2 * i + 1];
@@ -2510,11 +2948,16 @@ void gpu_timing_after_submit() noexcept {
               continue;
             }
             g_gpuTimingTotalsNs[static_cast<size_t>(slot.categories[i])] += end - begin;
+            frame[static_cast<size_t>(slot.categories[i])] += end - begin;
             first = std::min(first, begin);
             last = std::max(last, end);
           }
           if (last > first) {
             g_gpuTimingSpanNs += last - first;
+            if (last - first > g_gpuTimingLongestSpanNs) {
+              g_gpuTimingLongestSpanNs = last - first;
+              g_gpuTimingLongestNs = frame;
+            }
           }
           ++g_gpuTimingFrames;
         }
@@ -2528,7 +2971,8 @@ std::string gpu_timing_report() {
     return {};
   }
   static constexpr std::array<const char*, static_cast<size_t>(GpuTimingCategory::Count)> kNames{
-      "mono", "eyeL", "eyeR", "interp", "screen", "panel", "efbcopy", "palette", "peek", "snapshot", "present"};
+      "mono",    "eyeL",    "eyeR", "eyes",     "interp", "screen",
+      "panel",   "efbcopy", "palette", "peek", "snapshot", "present"};
   std::string text;
   if (g_gpuTimingFrames != 0) {
     const double frames = g_gpuTimingFrames;
@@ -2544,6 +2988,12 @@ std::string gpu_timing_report() {
     }
     const uint64_t between = g_gpuTimingSpanNs > sum ? g_gpuTimingSpanNs - sum : 0;
     text += fmt::format(" between-passes={:.2f}", static_cast<double>(between) / 1e6 / frames);
+    text += fmt::format(" | longest frame passes-span={:.2f}", static_cast<double>(g_gpuTimingLongestSpanNs) / 1e6);
+    for (size_t i = 0; i < kNames.size(); ++i) {
+      if (g_gpuTimingLongestNs[i] != 0) {
+        text += fmt::format(" {}={:.2f}", kNames[i], static_cast<double>(g_gpuTimingLongestNs[i]) / 1e6);
+      }
+    }
   }
   if (g_gpuTimingSkipped != 0) {
     text += fmt::format(" (untimed frames: {})", g_gpuTimingSkipped);
@@ -2551,6 +3001,8 @@ std::string gpu_timing_report() {
   g_gpuTimingTotalsNs.fill(0);
   g_gpuTimingSpanNs = 0;
   g_gpuTimingFrames = 0;
+  g_gpuTimingLongestSpanNs = 0;
+  g_gpuTimingLongestNs.fill(0);
   g_gpuTimingSkipped = 0;
   return text;
 }
@@ -2570,6 +3022,7 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
   // Per-invocation, not per-process: two encoders can be recording at once.
   gx::DrawEncodeState encodeState{};
   encodeState.boundTextureBindGroup = gx::g_emptyTextureBindGroup.Get();
+  encodeState.multiview = invocation.multiview;
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> lastDebugGroupStack;
 #endif
@@ -2726,7 +3179,9 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
       if (!draw.uniformReplayLayout.perspective) {
         continue;
       }
-      const gfx::PipelineRef pipeline = stencilTarget ? draw.stereoCompositeSourcePipeline : draw.compositeSourcePipeline;
+      const gfx::PipelineRef pipeline = invocation.multiview ? draw.multiviewCompositeSourcePipeline
+                                        : stencilTarget      ? draw.stereoCompositeSourcePipeline
+                                                             : draw.compositeSourcePipeline;
       if (pipeline == 0) {
         continue;
       }
@@ -2812,12 +3267,13 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
         }
         const gfx::Range* uniformOverride = nullptr;
         // Only a 2D draw the virtual screen actually claimed carries a stereo
-        // uniform range without being perspective.
+        // uniform range without being perspective; a shared pair
+        // (stereoPairShared) keeps the draw where the game put it.
         bool virtualScreenDraw = false;
         if (invocation.stereoEye < draw.gx.stereoUniformRanges.size() &&
             draw.gx.stereoUniformRanges[invocation.stereoEye].size != 0) {
           uniformOverride = &draw.gx.stereoUniformRanges[invocation.stereoEye];
-          virtualScreenDraw = !draw.gx.uniformReplayLayout.perspective;
+          virtualScreenDraw = !draw.gx.uniformReplayLayout.perspective && !draw.gx.stereoPairShared;
         } else if (invocation.interpolatedFrame >= 0 &&
                    static_cast<size_t>(invocation.interpolatedFrame) < draw.gx.interpolatedUniformRanges.size() &&
                    draw.gx.interpolatedUniformRanges[invocation.interpolatedFrame].size != 0) {
@@ -2830,11 +3286,17 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
             *invocation.sceneDrawn = true;
           }
           if (virtualScreenDraw && *invocation.sceneDrawn && !*invocation.cockpitDrawn) {
-            cockpit::render(*invocation.cockpitEncoder, *invocation.cockpitFrame, invocation.stereoEye,
-                            invocation.cockpitDepth, &pass);
+            if (invocation.multiview) {
+              cockpit::render_multiview(*invocation.cockpitEncoder, *invocation.cockpitFrame,
+                                        invocation.cockpitDepth, &pass);
+            } else {
+              cockpit::render(*invocation.cockpitEncoder, *invocation.cockpitFrame, invocation.stereoEye,
+                              invocation.cockpitDepth, &pass);
+            }
             *invocation.cockpitDrawn = true;
             encodeState = {};
             encodeState.boundTextureBindGroup = gx::g_emptyTextureBindGroup.Get();
+            encodeState.multiview = invocation.multiview;
             pass.SetBindGroup(0, g_staticBindGroup);
             pass.SetBindGroup(2, gx::g_emptyTextureBindGroup);
             scissorStateKnown = false;
@@ -2857,15 +3319,25 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
           viewportStateKnown = true;
           apply_viewport(fullEyeDraw);
         }
+        if (invocation.multiview &&
+            (virtualScreenDraw ? draw.gx.multiviewScreenPipeline : draw.gx.multiviewPipeline) == 0) {
+          // Recorded without its multiview sibling: the plain pipeline would not fit the layered pass.
+          break;
+        }
         gx::render(draw.gx, pass, encodeState, renderPasses[idx].requireReadyPipelines, uniformOverride,
-                   overrideTarget && invocation.target->depthFormat == wgpu::TextureFormat::Depth24PlusStencil8
+                   invocation.multiview
+                       ? (virtualScreenDraw ? draw.gx.multiviewScreenPipeline : draw.gx.multiviewPipeline)
+                   : overrideTarget && invocation.target->depthFormat == wgpu::TextureFormat::Depth24PlusStencil8
                        ? (virtualScreenDraw ? draw.gx.stereoScreenPipeline : draw.gx.stereoPipeline)
                        : (virtualScreenDraw ? draw.gx.exactScreenDepthPipeline : 0));
       } break;
       case ShaderType::Clear: {
         auto clearDraw = draw.clear;
         if (overrideTarget && invocation.target->depthFormat == wgpu::TextureFormat::Depth24PlusStencil8) {
-          clearDraw.pipeline = clearDraw.stereoPipeline;
+          clearDraw.pipeline = invocation.multiview ? clearDraw.multiviewPipeline : clearDraw.stereoPipeline;
+          if (clearDraw.pipeline == 0) {
+            break;
+          }
         }
         if (multiplayer) {
           const auto& sc = clearDraw.scissor;
@@ -2918,7 +3390,7 @@ static void render_pass_impl(const wgpu::RenderPassEncoder& pass, const std::vec
     } break;
     case CommandType::DebugMarker: {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
-      pass.InsertDebugMarker(wgpu::StringView(g_debugMarkers[cmd.data.debugMarkerIndex]));
+      pass.InsertDebugMarker(wgpu::StringView(invocation.debugFrame->markers[cmd.data.debugMarkerIndex]));
 #endif
     } break;
     }
@@ -2997,6 +3469,27 @@ static inline Range map(ByteBuffer& target, size_t length, size_t alignment) {
 }
 Range push_verts(const uint8_t* data, size_t length) { return push(g_verts, data, length, 0); }
 Range push_indices(const uint8_t* data, size_t length) { return push(g_indices, data, length, 0); }
+Range push_indices32(const uint32_t* data, size_t count) {
+  // The 16-bit templates before it may leave the staging on a half word; a 32-bit index must start on a whole one.
+  if (const size_t misaligned = g_indices.size() % sizeof(uint32_t); misaligned != 0) {
+    g_indices.append_zeroes(sizeof(uint32_t) - misaligned);
+  }
+  return push(g_indices, reinterpret_cast<const uint8_t*>(data), count * sizeof(uint32_t), 4);
+}
+size_t vertex_staging_room() noexcept {
+  return g_verts.capacity() > g_verts.size() ? g_verts.capacity() - g_verts.size() : 0;
+}
+size_t index_staging_room() noexcept {
+  return g_indices.capacity() > g_indices.size() ? g_indices.capacity() - g_indices.size() : 0;
+}
+void staging_overflow_abort(size_t requested, size_t capacity) noexcept {
+  // The region that overflowed is the one whose use matches its size.
+  Log.fatal("Frame staging overflow: {} bytes needed in a mapped region of {} (vertex staging {} of {} KiB in "
+            "use, index {} of {} KiB, uniform {} of {} KiB, storage {} of {} KiB)",
+            requested, capacity, g_verts.size() >> 10, VertexBufferSize >> 10, g_indices.size() >> 10,
+            IndexBufferSize >> 10, g_uniforms.size() >> 10, UniformBufferSize >> 10, g_storage.size() >> 10,
+            StorageBufferSize >> 10);
+}
 Range push_uniform(const uint8_t* data, size_t length) {
   return push(g_uniforms, data, length, g_cachedLimits.minUniformBufferOffsetAlignment);
 }
@@ -3071,8 +3564,8 @@ uint32_t align_uniform(uint32_t value) { return AURORA_ALIGN(value, g_cachedLimi
 
 void insert_debug_marker(std::string label) {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
-  auto idx = g_debugMarkers.size();
-  g_debugMarkers.emplace_back(std::move(label));
+  auto idx = g_debugFrame.markers.size();
+  g_debugFrame.markers.emplace_back(std::move(label));
   push_command(CommandType::DebugMarker, {.debugMarkerIndex = idx});
 #endif
 }
@@ -3081,22 +3574,22 @@ void insert_debug_marker(std::string label) {
 
 void aurora::gfx::push_debug_group(std::string label) {
 #if defined(AURORA_GFX_DEBUG_GROUPS)
-  g_debugGroupStack.push_back(std::move(label));
+  g_debugFrame.groups.push_back(std::move(label));
 #endif
 }
 void aurora_push_debug_group(const char* label) {
 #ifdef AURORA_GFX_DEBUG_GROUPS
-  aurora::gfx::g_debugGroupStack.emplace_back(label);
+  aurora::gfx::g_debugFrame.groups.emplace_back(label);
 #endif
 }
 void aurora_pop_debug_group() {
 #ifdef AURORA_GFX_DEBUG_GROUPS
-  if (aurora::gfx::g_debugGroupStack.empty()) {
+  if (aurora::gfx::g_debugFrame.groups.empty()) {
     aurora::gfx::Log.error("Debug group stack underflowed!");
     return;
   }
 
-  aurora::gfx::g_debugGroupStack.pop_back();
+  aurora::gfx::g_debugFrame.groups.pop_back();
 #endif
 }
 

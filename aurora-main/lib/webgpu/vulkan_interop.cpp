@@ -13,6 +13,8 @@
 #include <unistd.h>
 #include <vulkan/vulkan_core.h>
 
+#include "eye_blitter.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -100,6 +102,9 @@ struct Import {
   AHardwareBuffer* buffer = nullptr;
   wgpu::SharedTextureMemory memory;
   wgpu::Texture texture;
+  // The texture as a render attachment, for the blit; null when Dawn reports the buffer cannot be
+  // rendered into, which leaves the copy.
+  wgpu::TextureView view;
   wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
   uint32_t width = 0;
   uint32_t height = 0;
@@ -120,6 +125,8 @@ struct PendingTarget {
   int acquireFenceFd = -1;
   int32_t acquireImageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
+
+static_assert(kMaxImages <= webgpu::kEyeBlitSlots, "the blitter caches a bind group per image");
 
 class StereoBridge final {
 public:
@@ -271,6 +278,7 @@ public:
         wgpu::SharedTextureMemoryEndAccessState end{};
         import.memory.EndAccess(import.texture, &end);
       }
+      import.view = nullptr;
       import.texture = nullptr;
       import.memory = nullptr;
       AHardwareBuffer_release(import.buffer);
@@ -336,11 +344,16 @@ private:
       AHardwareBuffer_release(import.buffer);
       return nullptr;
     }
+    // A buffer allocated with AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER can be rendered into, which the
+    // blit needs; one that cannot keeps the copy.
+    const bool renderable =
+        (properties.usage & wgpu::TextureUsage::RenderAttachment) != wgpu::TextureUsage::None;
     const wgpu::TextureDescriptor textureDescriptor{
         .label = eye == 0 ? "OpenXR left eye shared texture"
                  : eye == 1 ? "OpenXR right eye shared texture"
                             : "OpenXR panel shared texture",
-        .usage = wgpu::TextureUsage::CopyDst,
+        .usage = wgpu::TextureUsage::CopyDst |
+                 (renderable ? wgpu::TextureUsage::RenderAttachment : wgpu::TextureUsage::None),
         .dimension = wgpu::TextureDimension::e2D,
         .size = {target.width, target.height, 1},
         .format = source.format,
@@ -352,6 +365,11 @@ private:
       Log.error("Dawn could not wrap the AHardwareBuffer for eye {}", eye);
       AHardwareBuffer_release(import.buffer);
       return nullptr;
+    }
+    if (renderable) {
+      import.view = import.texture.CreateView();
+    } else {
+      Log.warn("AHardwareBuffer for eye {} cannot be a render attachment; the eye is copied instead of drawn", eye);
     }
     import.format = source.format;
     import.width = target.width;
@@ -436,10 +454,17 @@ private:
     for (uint32_t n = 0; n < m_imageCount; ++n) {
       const uint32_t eye = m_images[n];
       const auto& import = *imports[eye];
+      if (import.view &&
+          m_blitter.Encode(encoder, eye, sources[eye], import.view, import.format,
+                           std::min(sources[eye].size.width, import.width),
+                           std::min(sources[eye].size.height, import.height))) {
+        m_encodedImports[eye] = imports[eye];
+        continue;
+      }
       const wgpu::TexelCopyTextureInfo source{
           .texture = *sources[eye].texture,
           .mipLevel = 0,
-          .origin = {},
+          .origin = {0, 0, sources[eye].layer},
           .aspect = wgpu::TextureAspect::All,
       };
       const wgpu::TexelCopyTextureInfo destination{
@@ -526,7 +551,9 @@ private:
   }
 
   void ReleaseImportsLocked() noexcept {
+    m_blitter.Reset();
     for (auto& [buffer, import] : m_imports) {
+      import.view = nullptr;
       import.texture = nullptr;
       import.memory = nullptr;
       if (import.buffer != nullptr) {
@@ -570,6 +597,7 @@ private:
   }
 
   std::mutex m_mutex;
+  webgpu::EyeBlitter m_blitter;
   std::unordered_map<AHardwareBuffer*, Import> m_imports;
   std::array<PendingTarget, kMaxImages> m_targets{};
   std::array<Import*, kMaxImages> m_encodedImports{};

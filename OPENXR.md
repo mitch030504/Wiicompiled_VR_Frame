@@ -10,6 +10,10 @@ build; see [Windows Vulkan](#windows-vulkan).
 
 This is an experimental renderer, not yet a release-ready VR mode.
 
+Two standalone headsets share this same pacing thread and presentation policy behind their own
+graphics bindings: the Meta Quest (Android Vulkan, `docs/quest-port.md`) and the Apple Vision Pro
+(Metal, through a private OpenXR provider over CompositorServices and ARKit, `docs/visionos-port.md`).
+
 ## Requirements
 
 - A Windows OpenXR runtime selected as the system's active runtime.
@@ -39,18 +43,20 @@ enabled = true
 required = false
 mirror_view = "normal"
 controller_mode = "wii_remote"
-frame_interpolation_fps = 0
+frame_interpolation_fps = 1
 refresh_rate = 0
 repeat_frames = false
 render_scale = 1.0
 world_units_per_meter = 500.0
 hud_distance_meters = 2.0
-hud_width_meters = 2.4
+hud_width_meters = 2.5
 hud_virtual_screen = true
 flat_screen = false
 immersive_window = false
-first_person = false
+flat_race_intro = true
+first_person = true
 first_person_toggle_click = true
+bullet_bill_camera = "game"
 first_person_seat = "cockpit"
 cockpit_units_per_meter = 100.0
 first_person_units_per_meter = 50.0
@@ -59,16 +65,32 @@ first_person_head_forward_meters = 0.0
 first_person_head_right_meters = 0.0
 first_person_hide_driver = true
 first_person_hidden_model = 0
+body_ik = true
+body_ik_hands_only = false
+body_ik_left_hand_roll = 90.0
+body_ik_right_hand_roll = -90.0
+real_arms = true
 first_person_rotation = "yaw_pitch"
 steering_wheel = true
 native_steering_wheel = true
 placeholder_steering_wheel = false
 object_culling = false
 hand_steering = true
-cockpit_item_hand = "left"
+cockpit_item_hand = "right"
 cockpit_item_throw = true
+cockpit_item_size = 0.2
 performance_level = "boost"
 ```
+
+Those are the desktop's defaults. The camera, Bullet Bill, held item and HUD width defaults, with
+`wheel_kart_degrees = 45`, are the settings tuned on a Quest 3 (2026-10-22), which the desktop
+shares since that evening. The Quest's own defaults differ where its hardware does:
+`mirror_view = "none"`, `refresh_rate = 72`, `hand_tracking = true`, `object_culling = true` and
+`foveation = "off"`; the Quest launcher writes only `render_scale` into its first Config.toml, and
+every other absent key reads as that default.
+The Quest 1 and 2 (`ro.product.device` `monterey` and `hollywood`) start lighter: `render_scale = 0.8`
+and `frame_interpolation_fps = 0`.
+*Reset VR settings* (see [Settings in the headset](#settings-in-the-headset)) returns to these.
 
 The seven `wheel_*` hand-steering tuning keys are described in
 [Steering wheel and hand steering](#steering-wheel-and-hand-steering).
@@ -91,6 +113,13 @@ three eye choices show that same image; only `"none"` differs. The F10 bar is dr
 image is chosen, so the setting can always be changed back.
 Eye mirror modes retain the last eye image when a desktop frame has no new XR packet, so they
 do not alternate with the normal camera. `"none"` also stays black between XR packets.
+While the window shows black or the eyes during an immersive race, the game's own flat render is
+seen nowhere, so it stops after the last pass whose EFB copy the eyes sample, as it always does on
+the Quest. This saves GPU time in proportion to the internal resolution. An eye choice shows that
+render, in full, until the window has received the race's first immersive frame, and with VR
+interpolation that can take a while. On a PC with a PS VR2 through SteamVR (Vulkan, interpolation
+Auto, automatic internal resolution), the flat render of a race frame cost 0.50 ms of GPU time with
+`"normal"`, 0.24 with `"left"` and 0.14 with `"none"`.
 
 ## Local multiplayer
 
@@ -117,20 +146,36 @@ for 1/2/3/4/1-screen transitions with VR interpolation on and off. Actual headse
 needs visual validation for course effects, HUD layout, pause/resume, and scene transitions.
 
 **F10 > VR > VR frame interpolation (experimental)** offers **Off, Auto, 72, 90, 120** and
-applies immediately. `frame_interpolation_fps` stores `0` for Off (the default), `1` for Auto,
-or the selected rate. The earlier `frame_interpolation = true` checkbox migrates to Auto.
+applies immediately. `frame_interpolation_fps` stores `0` for Off, `1` for Auto (the default on
+the desktop and the Quest 3; the Quest 1 and 2 default to Off), or the selected rate. The earlier `frame_interpolation = true` checkbox migrates to Auto.
 Auto renders at the headset's display deadlines; the numbered choices cap the rate of new
 stereo frames. They do not change the headset's physical refresh setting. For VDXR with Virtual
 Desktop set to 90 Hz, select Auto or 90. The menu shows both the detected headset rate and the
 rate of newly rendered VR frames, excluding repeated images. Menus and other virtual-screen
 scenes continue at the game's rate; assess interpolation during an immersive race.
 
+**F10 > VR > Display refresh rate** (`[vr] refresh_rate`, Hz; `0`, the desktop's default, keeps
+the rate the headset chose, and the Quest defaults to `72`) asks the runtime for that refresh through `XR_FB_display_refresh_rate`, so
+only Meta runtimes (the Quest, Quest Link) take it; elsewhere the rate is set in the VR runtime.
+A Quest 3 offers 72, 80, 90 and 120 Hz; the session logs the list and every change, and an
+unoffered rate is logged and ignored. It applies immediately, and the Quest launcher's settings
+page has it too. With VR frame interpolation every refresh gets a newly rendered image, so a
+higher rate is smoother and costs a full eye replay per refresh (measured on the Quest in
+`docs/quest-port.md`). Without it, 72 Hz shows one game frame in five for two refreshes, which
+reads as a stutter, and 120 Hz shows nearly every 60 Hz game frame for two (96-98% on a Quest 3:
+the game's clock and the display's are independent, so as they drift past the compositor's
+deadline a few frames are shown for one or three). A repeated frame is re-warped for the head
+only, so what moves across the view as the kart turns is seen twice at 120 Hz. The compositor
+then runs twice as often, a little more power for the same app GPU time.
+
 VR interpolation is independent of **Graphics > Race frame interpolation**. The simulation,
 physics, audio and VI remain at 60 Hz. Scene motion is delayed by one game frame (about 16.7 ms)
-to interpolate between known transforms. A monotonic scene playback clock is anchored when
-continuous history starts and follows the VI cadence without following per-frame seal jitter.
-Each rendered eye pair still uses a fresh predicted head pose. In particular, a runtime predicting
-head poses 40-60 ms ahead must not advance scene playback beyond its known endpoints.
+to interpolate between known transforms. Each image shows the scene at its own predicted display
+time minus a playback delay, so the scene advances by exactly the display's step (8.33 ms at
+120 Hz) however late the frame worker starts that image; see "Scene playback" below. Each
+rendered eye pair still uses a fresh predicted head pose. In particular, a runtime predicting
+head poses 40-60 ms ahead must not advance scene playback beyond its known endpoints: only the
+steps between display times are used, never their absolute value.
 This needs enough GPU headroom to render both eyes at the target rate, and carries the
 desktop interpolator's experimental artifacts, especially for unmatched or changing geometry.
 
@@ -142,10 +187,12 @@ settings are ignored. Completed rendering wakes the XR thread immediately. A 50 
 still protects pauses and window dragging without eager repeats during rendering.
 
 `render_scale` scales the per-eye size recommended by the OpenXR runtime (0.25 to 2, never above the
-runtime's maximum). It defaults to 1.0 on PC and 0.8 on the Quest, whose mobile GPU needs the
-headroom. It is live: **F10 → VR → Render resolution** (also on the headset panel's VR tab) sets it
+runtime's maximum). It defaults to 1.0 on PC and the Quest 3, and to 0.8 on the Quest 1 and 2
+(0.8 on every Quest until 2026-10-22, when the Quest's defaults became its tester's settings). It is live: **F10 → VR → Render resolution** (also on the headset panel's VR tab) sets it
 in percent, applies it when the slider is let go, and saves it. Below the slider, *Each eye* gives
-the left eye's size now and, while they differ, the size the slider's value gives.
+the left eye's size now and, while they differ, the size the slider's value gives. On the Vision
+Pro with foveated rendering it sets visionOS's render quality instead of the eye size (see
+[Foveated rendering](#foveated-rendering)).
 
 `adaptive_resolution` (default off; *Adaptive resolution (experimental)* on the VR tab) lowers the
 race's eye resolution in 10% steps, down to 70% of `render_scale`, while new eye frames fall below
@@ -187,15 +234,21 @@ it is live and can be flipped from the F10 settings bar.
 immersive stereo: the whole race, 3D world and HUD alike, is the game's own picture on the quad, as
 in DolphinXR's Flat Screen mode. The first-person camera, hand steering, the lean-back angle, VR
 frame interpolation and `hud_virtual_screen` shape only the immersive race view, so none of them
-apply while it is on; the right-thumbstick first-person toggle is ignored rather than changing the saved
-setting. It is live, as **F10 → VR → Race view → Flat screen** (the headset panel's VR tab) and the
-Quest launcher's Settings page, and turning it on or off mid-race switches on the next frame through
+apply while it is on; the right-thumbstick camera switch is ignored. It is live, as
+**F10 → VR → Race view → Flat screen** (the headset panel's VR tab) and the Quest launcher's
+Settings > VR, and turning it on or off mid-race switches on the next frame through
 the presentation policy's safety generation.
 `immersive_window` (default off) is the third race view, between the two: the race keeps its
 immersive stereo view, head tracking and all, but is seen only through a window, with the room
 around it on the Quest; see [The immersive window](#the-immersive-window). `flat_screen` wins when
 both are set. The settings present the three as one choice, **Race view**: Immersive, Immersive
 window or Flat screen.
+`flat_race_intro` (default on) shows each race's intro, the course preview (`RaceManager`'s stage
+0), on that flat screen whatever the race view, and turns the race immersive (or the immersive
+window) at the countdown, on the same frame the default camera takes over (see *Camera modes*
+below). Off, the intro is shown as the race view shows the race, as before. It is live, as
+**F10 → VR → Race intro** (Immersive or Flat screen, greyed out when the race view is Flat screen,
+which keeps the intro on the screen anyway) and the Quest launcher's *Race intro*, mid-intro too.
 `passthrough` (Quest only, default on) shows the room through the headset's cameras around the
 menu screen and every other virtual screen, instead of black: an `XR_FB_passthrough`
 reconstruction layer submitted under the screen's quad, as PPSSPP VR does, with the blend mode
@@ -207,7 +260,7 @@ live, from the headset panel's VR tab or the launcher's Settings page. The app d
 So that the room frames the picture rather than black bands, the Quest's menu quad shows only the
 part of its eye-sized image Aurora draws into (the desktop snapshot, and the in-eye settings
 panel's rectangle), at the same size per pixel, so nothing moves.
-`hand_tracking` (Quest only, default off) makes the first-person cockpit's hands follow the
+`hand_tracking` (Quest only, default on) makes the first-person cockpit's hands follow the
 headset's hand tracking; see "Tracked hands" under
 [Steering wheel and hand steering](#steering-wheel-and-hand-steering).
 How each eye is replayed is fixed; the former `stop_at_display_copy`, `skip_copy_clears` and
@@ -220,27 +273,33 @@ copies the desktop image made and never performs them, so it keeps drawing in th
 and it leaves out whatever a later clear of the whole color and depth erases. The picture is the
 same with less GPU memory traffic, which a tiled mobile GPU pays for at every split (the "Eye replay
 plan" log line reports each new pass structure).
-`first_person` and the `first_person_*` values are the first-person camera described below. All
-four are live and are also exposed in the F10 settings bar.
+`first_person` (the camera each race starts on), `bullet_bill_camera` and the `first_person_*` values
+are the first-person camera described below, and `body_ik`, `body_ik_hands_only` and the
+`body_ik_*_hand_roll` angles the [character body](#character-body) drawn in its cockpit;
+`real_arms` (Apple Vision Pro only) shows the wearer's own arms instead. All are live and are also exposed in the F10
+settings bar.
 `performance_level` is the level asked of the runtime through `XR_EXT_performance_settings` for
 its CPU and GPU domains: `boost`, `sustained_high`, `sustained_low`, `power_savings`, or
 `default` to leave the runtime's own choice. Standalone headsets clock their cores by this
 request (see `docs/quest-port.md`); desktop runtimes rarely offer the extension, and the setting
 then does nothing. It is read at launch, and the session log records whether the runtime accepted
 it and any later performance notification (a thermal or rendering warning).
-`foveation` (Quest and Steam Frame only, default `medium`) shades the edges of the immersive race view more coarsely:
-`off`, `low`, `medium` or `high`, see [Foveated rendering](#foveated-rendering). A session launched
-with it off runs without fragment density maps, so going from `off` to a level takes a restart;
-between levels, and back to `off`, it is live from the headset panel's VR tab. The launcher's
-Settings page has it too. `eye_tracked_foveation` (default on for the Steam Frame, off elsewhere)
-centres it on the player's gaze where the runtime offers `XR_EXT_eye_gaze_interaction` with an eye
-tracker; see [Eye-tracked foveation](#eye-tracked-foveation).
+`foveation` (Quest, Steam Frame and Vision Pro; default `off`, `medium` on the Steam Frame and the Vision Pro) shades the edges of
+the immersive race view more coarsely: `off`, `low`, `medium` or `high`, see
+[Foveated rendering](#foveated-rendering). On the Quest a session launched with it off runs without
+fragment density maps, so going from `off` to a level takes a restart; between levels, and back to
+`off`, it is live from the headset panel's VR tab. The launcher's Settings page has it too. On the
+Vision Pro any level means on, it applies when the next immersive space opens, and the launcher's
+Settings page shows it as a switch that writes `medium` or `off`.
+`eye_tracked_foveation` (default on for the Steam Frame, off elsewhere) centres the foveation on the
+player's gaze where the runtime offers `XR_EXT_eye_gaze_interaction` with an eye tracker; see
+[Eye-tracked foveation](#eye-tracked-foveation).
 `refresh_rate` is the display rate in Hz asked of the runtime through `XR_FB_display_refresh_rate`
-each time the session starts and whenever it changes, or `0` (the default, `120` on the Steam
-Frame) to leave the headset's own. The game renders 60 frames a second, so 120 Hz shows each frame
-for exactly two refreshes. A rate the runtime does not list, or declines, is logged and leaves its
-own; setting `0` again restores the rate the session started at. It is live from F10 / the headset
-panel (*Headset refresh rate*) and the Quest launcher; runtimes without the extension ignore it.
+each time the session starts and whenever it changes, or `0` to leave the headset's own (default
+`120` on the Steam Frame, `72` on the Quest, `0` elsewhere). The game renders 60 frames a second, so
+120 Hz shows each frame for exactly two refreshes. A rate the runtime does not list, or declines, is
+logged and leaves its own; setting `0` again restores the rate the session started at. It is live
+from F10 / the headset panel (*Display refresh rate*); runtimes without the extension ignore it.
 `repeat_frames` (default off, on for the Steam Frame) submits the last frame again, with the poses it
 was rendered for, on each refresh the game has no new frame for, so a runtime sees the app at the
 display's rate and does not halve it and fill refreshes itself (SteamVR on the Frame did, doubling the
@@ -280,7 +339,7 @@ Touch controllers. The port is served through KPAD like a Bluetooth remote
 | Left trigger | Z |
 | Left Y | Settings panel (not a Wii button) |
 | Either grip | Takes hold of the wheel (not a Wii button) |
-| Right stick click | First-person camera on / off (not a Wii button) |
+| Right stick click | This race's camera: game / first person (not a Wii button) |
 | Right controller motion and aim | Wii Remote accelerometer and pointer |
 | Left controller motion | Nunchuk accelerometer |
 
@@ -335,13 +394,28 @@ see [Steering wheel and hand
 steering](#steering-wheel-and-hand-steering). Turning the wheel moves the controllers, and the game's
 own motion detection still reads them, so a sharp enough turn can read as a shake.
 
-**Held item.** `cockpit_item_hand` accepts `"left"` (default), `"right"`, or `"off"` and is also
+**Held item.** `cockpit_item_hand` accepts `"left"`, `"right"` (the default), or `"off"` and is
+also
 available in F10 > VR. In cockpit view, the selected tracked hand holds one item model from the
 game's `Race/Common.szs` after the roulette settles. The item stands upright just above the palm
-with its front toward the player. It turns only with the hand's heading, so rolling or tilting the
-hand never tips it over. Triple items show their remaining inventory count beside the model, facing
-the player. The display follows player 1's inventory: using, losing, or deploying the
-item removes it from the hand even if a deployed object remains near the kart. Stick steering and
+with its front toward the player, `cockpit_item_size` metres across its largest side (0.2 by
+default, 0.05 to 0.60; **Held item size** in F10 > VR and the Quest launcher, live). It turns only with the hand's heading, so rolling or tilting the
+hand never tips it over. On Apple Vision Pro with `real_arms` on (the default) no cockpit hand is
+drawn, so the item stands over the wearer's own palm, placed from the hand-tracking joints. A triple (mushrooms, green or red shells, bananas) shows what is left of it
+as copies of the single item at half the item size, drawn as instances of one model: three in a
+triangle, two at the back and a little higher with the third in front of them, then two side by
+side, then one in the middle. The display follows player 1's inventory: using, losing, or deploying the
+item removes it from the hand even if a deployed object remains near the kart, so a triple of shells
+or bananas leaves the hand together once it circles or trails the kart, while triple mushrooms go one
+at a time. The model grows into the hand over 0.1 s when it arrives and shrinks away over 0.1 s when it
+goes (`cockpit_item::step_item_animation`, eased at both ends; one turned round midway goes on from the
+size it had reached). A used copy of a triple shrinks away where it stands while the others close up
+into the smaller arrangement over the same 0.1 s. Each use of the golden mushroom squeezes it to 75 %
+of its size over 0.1 s and back over 0.1 s; a use before that is done, as when the button is mashed,
+snaps it back to full size and starts again. The game stamps each use in the inventory
+(`Item::Player+0xAC`, written by `UseGoldenMushroom`), which reaches Aurora as
+`AuroraCockpitItem::useMark`. Nothing is animated late after first person was off while the item
+changed. Stick steering and
 the existing item buttons still work. The imported models use their static bind pose; item effects
 and animations are not reproduced in the hand. Each material is drawn from its own data: texture
 layers with their wrap modes, SRT and environment mapping, vertex colours, culling, blending and up
@@ -355,7 +429,10 @@ forward or back, the item button (the left trigger: Z, or the GameCube's L) pres
 while it stays pushed, then the stick handed back. Items used on the press and items thrown on the
 release (a trailed shell or banana) both see the aim. Swinging while holding the item button throws
 the trailed item, and that held button is then ignored until it is let go, so it does not use the
-next item of a triple. Only the stick's Y axis moves, so a held wheel keeps steering. A swing counts
+next item of a triple. Items already out, a triple circling or trailing the kart or a shell or banana
+held behind, leave the hand empty, and a swing throws the next of them, as a press of the item button
+would; with nothing in the hand and nothing out, a swing throws nothing. Only the stick's Y axis moves,
+so a held wheel keeps steering. A swing counts
 when the hand covers enough ground along the seat's forward axis within a short window, mostly
 along that axis, and is still moving that way: with a controller 18 cm forward or 15 cm back within
 0.12 s. A bare hand gets an easier profile, 15 cm forward or 13 cm back within 0.15 s. The headset's
@@ -383,14 +460,14 @@ plays one shake instead. With `hand_tracking` off a bare hand presses nothing bu
 A/B → South/East, X/Y → West/North, index triggers → trigger axes, grips → shoulders, thumbsticks
 → sticks (clicks → stick buttons), left menu → Start. Every binding in the F10 controller menu
 applies. Left Y is GameCube Y here, so clicking both thumbsticks together opens the settings panel
-instead. The right thumbstick click on its own still toggles the first-person camera.
+instead. The right thumbstick click on its own still switches the race's camera.
 
 `"none"` makes the controllers nothing to the game, for playing with another controller (a desktop
 gamepad, a USB wheel or a Bluetooth Wii Remote). The virtual gamepad is unplugged, so it takes no
 port and the other controllers keep theirs; the game sees a switch to or from `"none"` as that
 controller disconnecting or connecting. The plugging follows the mode on the game thread, where the
 gamepad is already written, so the pacing thread never waits on SDL's joystick lock for it. The
-controllers still open the settings panel with left Y, point at it and toggle the first-person camera
+controllers still open the settings panel with left Y, point at it and switch the race's camera
 with a right thumbstick click; they press no game button, drive no Wii Remote, cannot take hold of
 the cockpit's wheel, and the game's rumble does not reach them.
 
@@ -407,10 +484,21 @@ thumbsticks together** instead); the left controller's menu button and the panel
 also close it. It can be opened from the desktop as well, with
 **F10 → VR → Show these settings in the headset**.
 
-The panel has the F10 bar's menus as tabs (VR, Camera, Graphics, Controllers, Audio, Diagnostics) and a
-*Recenter view* button. Aim a controller at it: the cursor goes where you aim, a trigger (or A / X)
+The panel has the F10 bar's menus as tabs (VR, Camera, Graphics, Controllers, Audio, Diagnostics), a
+*Recenter view* button and a *Quit game* button. *Quit game* asks first, in place of the tabs (closing
+the panel cancels), then ends the game the way the Quest system menu's Quit or closing the desktop
+window does: it queues SDL's quit event rather than exiting from the panel, which is drawn on a guest
+fiber where the Quest cannot call into Java. Aim a controller at it: the cursor goes where you aim, a trigger (or A / X)
 selects and drags sliders, and a thumbstick scrolls. Whichever hand last pulled its trigger does the
 pointing. Changes apply exactly as they do from the F10 bar, and the two stay in step.
+
+**F10 → VR → Reset VR settings** (asking once more in place of the button) puts every setting of
+the VR and Camera tabs back to its default at once, live: `RuntimeConfigFile::ResetVrPreferences`
+removes the `[vr]` keys in `kVrPreferenceKeys` from Config.toml and the loaded config, so each
+reads the runtime's own default for the platform, as on a fresh install, and the panel applies them.
+`enabled`, `required`, `controller_mode`, `direct_presentation`, `multiview` and the launch-only
+keys stay. The Quest launcher and WheelWizard VR offer the same reset at the end of their VR tab and
+remove the same keys; their copies of the list must follow `kVrPreferenceKeys`.
 
 While the panel is open, and until every button has been released after it closes, the game sees
 the VR controllers idle: no buttons, no pointer and a remote at rest. Nothing reaches the game from
@@ -469,9 +557,9 @@ the panel is closed or has no place yet, and render-first pacing.
 
 ## The first-person camera
 
-By default the headset sits where Mario Kart's own chase camera sits, and `world_units_per_meter`
-of 500 presents the race as a small diorama on a table. Turning on `first_person` moves the camera
-to the local driver's head instead, at one of two seats:
+With the game's camera the headset sits where Mario Kart's own chase camera sits, and
+`world_units_per_meter` of 500 presents the race as a small diorama on a table. First person moves
+the camera to the local driver's head instead, at one of two seats:
 
 - `first_person_seat = "cockpit"`, the default, sits you at the driver's own eyes, behind the
   steering wheel, at a life-size scale, so the wheel or handlebar is within reach of your hands.
@@ -488,25 +576,52 @@ to the local driver's head instead, at one of two seats:
   strike or a mega mushroom resizes the view, the wheel and the grab reach together. The seat
   follows the simulation's position and driving direction, never the animated chassis, so damage
   spins and tricks do not throw it around.
-  **Recenter view** (including its key binding) and headset reference-space recentering request a
-  fresh cockpit calibration as well as resetting the headset position. The previous seat stays
-  in place until a new stable, neutral measurement is ready; then height and wheel clearance are
-  recalculated together. Recenter while driving straight at normal size to replace a bad initial seat.
+  The head is measured against the vehicle matrix read at the race draw, the one its bones were
+  posed from: by the frame's display copy the game has already stepped the kart again, so the
+  live matrix would place a head measured at speed a whole step (60 to 120 units) behind the seat.
+  **Recenter view** (including its key binding) and headset reference-space recentering only
+  reset the headset position, which puts your head back at the measured eye. They keep the seat:
+  the character body's seated skeleton is taken once from the same starting pose, and a head
+  measured mid-race, in a driving pose, would put the view beside the drawn head (13 units off in
+  height for one character measured, and leaning into turns). Until 2026-10-21 a recenter measured the
+  seat again, and a recenter at speed moved the view up to 90 units behind the character's head.
 - `first_person_seat = "custom"` places the head at `first_person_head_up_meters` and its two
   companions in the kart's own frame, at `first_person_units_per_meter`.
 
 Both are a matter of taste rather than properties of the game, so the F10 bar exposes them.
 
-**Toggling it from a controller.** Clicking the right thumbstick turns first person on or off
-exactly as the F10 checkbox does, and the choice is saved the same way. It works on the VR
+**Camera modes.** After heurazy's
+[Wiicompiled VR PLUS](https://github.com/heurazy/Wiicompiled_VR-PLUS) fork, a race shows one of
+two cameras, the game's or first person. Each race shows the game's own camera through its intro
+(the course preview, `RaceManager`'s stage 0), so the flyover plays as the game made it (on the
+flat screen under `flat_race_intro`), then
+starts on the default camera once the countdown begins: `first_person`, where `true`, the default,
+is first person (**F10 → Camera → Default camera**, also the Quest launcher's *Default camera*). During the
+race the camera can be switched for that race only, with the right thumbstick click below or
+**F10 → Camera → This race** (shown during a race, greyed out until the intro is over). That choice
+is kept in memory, never saved, and the next race starts on the default again; outside races and
+during the intro a switch is refused, so it cannot leak into the next race. Each switch logs
+`[mkw-vr] this race's camera: first person` (or `game camera`). `mkw_vr_camera_mode_tests` covers
+these rules.
+
+`bullet_bill_camera` decides what first person shows while you are a Bullet Bill: `"inside"` rides
+inside the bullet as described below, and `"game"`, the default, shows the game's own camera until
+the Bullet Bill ends, then first person again (**F10 → Camera → Bullet Bill**: *Ride inside* or
+*Game camera*; also in the Quest launcher). That override leaves the race's own choice alone, and F10
+notes it under *This race*; a click during it switches that choice, which shows once the Bullet Bill
+ends.
+
+**Switching from a controller.** Clicking the right thumbstick switches the race in progress between
+the game's camera and first person, as *This race* does, and is never saved. It works on the VR
 controllers in either presentation (the right controller gives a short tick), and on any other
 gamepad while VR is running. A click counts on release, and only if the left thumbstick stayed up
 and the settings panel stayed closed throughout, so clicking both thumbsticks to open the panel in
-gamepad mode never toggles the camera. A gamepad whose right thumbstick click is bound to a
+gamepad mode never switches the camera. A gamepad whose right thumbstick click is bound to a
 GameCube control on its port, as a button or in an input expression, keeps it for the game instead.
-Toggled in a menu, the change applies from the next race. `first_person_toggle_click = false`, or
-the F10 checkbox under the camera toggle, turns the click off. `mkw_vr_camera_toggle_tests` covers
-the click rule.
+A click in a menu or during the intro changes nothing and logs one
+`[mkw-vr] right thumbstick click ignored` line. `first_person_toggle_click = false`, or the F10
+checkbox under the camera choices, turns the click off. `mkw_vr_camera_toggle_tests` covers the
+click rule.
 
 The kart is selected through the game's local-screen-to-racer mapping, including online races
 where your racer is not slot zero. First person requires a locally controlled racer; spectating
@@ -518,6 +633,18 @@ view space into the space to render from. That transform is published with the s
 the renderer composes it onto every perspective draw's model-view matrix, alongside the headset's
 own per-eye delta. The kart's *physics* pose is used deliberately, not the animated model: an
 animated frame would bob and lurch the camera.
+
+The kart is read at the race draw boundary (`ScnMgrRace::Draw`, or the character body's
+`ScnRoot::CalcView` wrapper just before it), and the transform is finished at the frame's
+`GXCopyDisp`, once the scene camera the draws used is set. By then the game has stepped the kart's
+simulation and body matrix again, but not the models' bones, so the cockpit's seat and its eye
+measurement come from what the draw boundary read. When the game falls behind it catches up
+by running a second simulation step before it draws: CalcView runs twice and the draws show the
+second step, so every CalcView reads the kart again (`SeatLatchClock`, covered by
+`mkw_vr_first_person_tests`). Keeping the first reading put the seat a whole kart step, up to a
+metre in the cockpit, away from the drawn kart on those frames. Without VR frame interpolation that
+showed for a single displayed frame; with it, the error was blended across the displayed frames on
+either side, and the kart visibly jumped in busy scenes.
 
 `first_person_rotation` decides where the view's orientation comes from, mirroring DolphinXR's
 camera-anchor modes. `"yaw"` keeps the horizon level through a chase-camera tilt or a banked corner.
@@ -552,12 +679,18 @@ nothing, and the log reports how many it has when the mode engages. The F10 bar 
 two toggles, "Hide driver" and "Hide driver and kart", alongside a button that restores every
 first-person default. Both settings touch your own kart
 only, so the other racers are untouched, and the original values are restored when first person
-stops or the race ends. This is the one place the first-person camera modifies the game rather than
-only reading it.
+stops or the race ends. First person, and with it the hidden driver and the character body, holds
+only while the OpenXR session runs: with the headset idle the flat image (the desktop mirror, the
+Apple Vision Pro's game window) keeps the game's own camera with its driver in place. This is the one place the first-person camera modifies the game's state
+rather than only reading it (the [character body](#character-body) rewrites only matrices it puts
+back before gameplay sees them). In the cockpit seat with `body_ik` on, the character body takes
+over the driver instead, and these two settings apply only to drivers it does not draw (Miis and
+unknown models); the F10 toggles and the launcher's row are greyed out then.
 
-In cockpit view, your Bullet Bill keeps its animated arms but hides the body, eyes and rear
-exhaust cone, which otherwise fills the view from inside. The runtime resolves the local racer's
-Killer model and registers its rigid body position arrays with the renderer for that frame.
+With `bullet_bill_camera = "inside"`, in cockpit view, your Bullet Bill keeps its animated arms but
+hides the body, eyes and rear exhaust cone, which otherwise fills the view from inside. The
+runtime resolves the local racer's Killer model and registers its rigid body position arrays
+with the renderer for that frame.
 Only draws at that Bullet Bill's own model-view transform are skipped; opponents sharing the
 model, arm joints, and the separate ground shadow remain visible. The requests are cleared after
 the frame and when cockpit view stops. This changes rendering only, without modifying game assets
@@ -573,8 +706,8 @@ Mario Kart hides what its own chase camera cannot see, and that camera does not 
 headset is looking. Turn your head far enough in an immersive race, or look over your shoulder
 in first person, and karts, characters and course objects are simply missing until the game
 camera catches up; the race intro's pan shows it too, since the other racers are culled from the
-intro camera's narrow view. `object_culling = false` (F10 > Camera > Object culling, also on the
-headset settings panel's Camera tab) draws them anyway, and takes effect immediately. That is
+intro camera's narrow view. `object_culling = false` (F10 > Camera > Object culling: Disabled, also
+on the headset settings panel's Camera tab) draws them anyway, and takes effect immediately. That is
 the PC's default. The Quest defaults to `true`, the game's own culling, because every model
 drawn costs its GPU twice, once per eye.
 
@@ -613,9 +746,14 @@ Ported from [heurazy's mario-kart-wii-VR-port](https://github.com/heurazy/mario-
 (GPL-3.0-or-later). It applies to the cockpit seat.
 
 **The wheel turns.** With `steering_wheel = true` (the default) the kart's steering wheel or the
-bike's handlebar turns with your steering: the left stick's deflection at the full-lock angle
-(`wheel_kart_degrees` 90, `wheel_bike_degrees` 45), eased so a flicked stick does not snap it round,
-or the hands' own angle while they hold it. `native_steering_wheel = true` turns the vehicle's own
+bike's handlebar turns with your steering: the steering the game applies to the kart at the
+full-lock angle (`wheel_kart_degrees` 90, `wheel_bike_degrees` 45), eased so a flicked stick does
+not snap it round, or the hands' own angle while they hold it. That steering is the kart's own
+stick (`KartState+0x88`, the value `Kart::Movement::UpdateTurn` turns by), so the wheel turns
+whichever controller drives: the VR controllers, a gamepad, a keyboard or a steering wheel the
+game reads as a controller. It is already mirrored in mirror cups, like the scene the wheel is
+drawn in. The VR left stick stands in only while the kart cannot be read; a USB wheel set up in
+`PhysicalWheel.toml` shows its own unquantised angle. `native_steering_wheel = true` turns the vehicle's own
 model. Karts bake the wheel into the body, so at the race draw boundary the runtime decodes the
 body's MDL0 position arrays and shape connectivity. Hand grips locate the wheel, but its complete
 rim determines the rotation centre, radius and tilt: grip height/spacing varies by character.
@@ -656,7 +794,11 @@ neighbour's array binding, so only draws that reached the same decision may merg
 per array instead, and so refusing to merge every primitive that binds the vehicle's array, cost 6 ms
 of GPU time a frame on a Quest 3 (a race frame has 228 such primitives, recorded once and replayed in
 the mono pass and both eyes) and took a 56 FPS race down to 42. `debug.wiicompiled.fpslog 1` reports
-the draw calls a frame and the primitives merged away, which is where that shows up first.
+the draw calls a frame and the primitives merged away, which is where that shows up first, and a line
+counting why the other draws did not join the one before them (a GX state change, a particle quad, a
+2D draw while stereo records, the first draw of a pass, lines or points, a vertex-motion or instanced
+predecessor, or the wheel's arrays), and with the geometry cache on (`[video] geometry_cache_mb`, the
+Quest's default) a line counting the display lists it served and resolved.
 
 The copy is matched against the race camera's view (`RaceCamera::GetViewMtx` with no dolly offset),
 because the scene camera is only set once the draws run. The log reports, once a second, how far
@@ -677,7 +819,12 @@ or near a bar end, scaled by `wheel_grab_assist`. Once taken, only letting go of
 it. One hand steers by its angle around the hub; two hands steer by the line between them, so leaning
 or moving both arms together does not steer, and a hand joining, leaving or crossing the hub keeps
 the steering where it was. Turning past full lock is kept, so retracing the gesture returns to the
-same centre, while the game's steering saturates at full lock. `wheel_response` scales how quickly
+same centre, while the game's steering saturates at full lock. How far the hands turn for full lock
+is the hand steering sensitivity: `wheel_kart_degrees` (default 45) and `wheel_bike_degrees`
+(default 45), 20 to 180, offered as **Hand steering sensitivity (kart)** and **(bike)** right under
+Hand steering in F10 > VR, the headset panel, and the Quest launcher's Settings > VR; a lower angle
+is more sensitive. The stick's steering does not change;
+the wheel only shows it at the same full-lock angle. `wheel_response` scales how quickly
 the wheel follows, `wheel_tracking_grace` (seconds) how long a hand that loses tracking keeps hold,
 and `wheel_haptics` gives a short pulse on grab and release.
 
@@ -692,8 +839,8 @@ player 1's GameCube controller. The cockpit's wheel follows its calibrated steer
 full-lock angle as the stick (`wheel_kart_degrees`, `wheel_bike_degrees`), and hand steering steps
 aside while it drives.
 
-**Tracked hands.** `hand_tracking` (Quest only for now, default off; the Quest launcher's
-Settings > VR and the headset panel's Camera tab, under hand steering, which it needs) poses the
+**Tracked hands.** `hand_tracking` (Quest only for now, default on; the Quest launcher's
+Settings > Camera and the headset panel's Camera tab, under hand steering, which it needs) poses the
 cockpit hands from the headset's hand tracking instead of curling them with the grip. Two hand
 trackers (`XR_EXT_hand_tracking`) are located every XR frame at the display time. While the
 controllers are held the Quest builds the joints from their touch sensors
@@ -731,6 +878,13 @@ it, so the cameras track that hand at once, while a held controller keeps workin
 from its touch sensors). The log says `OpenXR simultaneous hands and controllers on` (and `off`
 when the option goes off). Meta documents that it cannot run together with passthrough and wide
 motion mode both on, and not while body tracking is; this app uses neither of the last two.
+
+The Apple Vision Pro takes the same path with nothing to put down: its OpenXR provider
+(`docs/visionos-port.md`, "Input") is an `XR_EXT_hand_tracking` runtime over ARKit's skeletons,
+reports the cameras as the data source, an index pinch as the aim state's pinch and a little-finger
+pinch as its menu (visionOS has no palm-up gesture to give away), and answers `khr/simple_controller`
+while the app holds hand trackers, so `hand_tracking` (on by default there, "Drive with your hands")
+turns the rules below on and off live. No hand is drawn there: the headset shows the wearer's own.
 
 With tracked hands on, bare hands drive. A hand is bare while it has no controller in it (its
 squeeze action inactive) and either drives `khr/simple_controller` or has camera-tracked joints (a
@@ -770,7 +924,8 @@ shake); `debug.wiicompiled.inject <n>:flick` plays the same shake with or withou
 mesh where it offers one (`XR_EXT_hand_tracking` and `XR_FB_hand_tracking_mesh`, requested when
 hand steering or tracked hands are on at launch), otherwise procedural gloves that curl with the
 squeeze. A Quest 3 offers that mesh even without the app declaring hand tracking, and the log says
-which is drawn (`[mkw-vr] cockpit hands:`). Both close their fingers towards the palm: the mesh's joints point
+which is drawn (`[mkw-vr] cockpit hands:`); a hand the [character body](#character-body) draws
+gets neither. Both close their fingers towards the palm: the mesh's joints point
 -Z towards the fingertip and +Y out of the back of the hand, so flexion is negative about the
 joint's own X, on both hands. They and the
 separate VR wheel or handlebar travel with the stereo packet in metres in the seated frame, and each
@@ -794,6 +949,94 @@ geometry and the hand-off to the game, and `mkw_vr_hand_tracking_tests` the trac
 per-draw substitution and the overlay geometry, joint skinning included, and `cockpit_gpu_smoke`
 its depth test on a real GPU.
 
+## Character body
+
+Ported from heurazy's [Wiicompiled VR PLUS](https://github.com/heurazy/Wiicompiled_VR-PLUS)
+(GPL-3.0-or-later), whose `docs/BODY-IK.md` describes the original. It applies to the cockpit seat.
+
+With `body_ik = true` (the default; **F10 → Camera → Character body**, the headset panel's Camera
+tab and the Quest launcher's Settings > VR) your own character is drawn around you in the cockpit,
+from the game's own skeleton, mesh and textures: the torso sits in the seat, the arms reach for the
+tracked controllers, and the head is hidden so it never blocks the view. `body_ik_hands_only = true`
+(*Character hands only*) hides the body and arms and keeps only the character's hands, following
+the controllers. Both are live. Nothing is added to the game's data.
+
+On Apple Vision Pro, `real_arms = true` (the default; **Show my real arms** in the settings panel's
+Camera tab, live, and in the launcher's Settings) keeps the wearer's own arms and hands composited
+over the race (`upperLimbVisibility`), and the character body is then neither posed nor drawn, so it
+never doubles them; nor is any cockpit hand, and the held item stands over the real palm. With
+`real_arms = false` the headset hides the arms and the cockpit is the other headsets' one: the
+character body as `body_ik` says, or hands drawn from the tracked joints (the provider has no
+runtime hand mesh). `real_arms` does nothing on the other headsets.
+
+It is drawn only while first person is what the race shows, with the cockpit seat, and not while
+you are a Bullet Bill. Standard rigs (both arms' `arm_*1`, `arm_*2` and `wrist_*1` bones, and a head
+bone) are supported. Miis, whose face is a separate model, and skeletons it does not recognise keep
+the previous behaviour: the driver is hidden as `first_person_hide_driver` says, and the VR gloves
+are drawn. King Boo, whose head and body cannot be separated, is always hands only.
+
+**How it is drawn.** One native function wraps `nw4r::g3d::ScnRoot::CalcView` (0x8006FA50,
+registered with `REGISTER_NATIVE_FUNCTION_AS`, which keeps the translated body for the wrapper to
+call). Before the view calculation it rewrites the local driver's world-matrix palette, and only
+that:
+
+- the seated torso is latched once per driver and model, in the kart's own frame, so it stays with
+  the kart and the game's drift, jump and trick animations cannot lift it into the view;
+- the legs keep their native driving and drift articulation relative to that seat, only while both
+  of the driver's animation layers play a driving pose (driving, drift, steering, reverse, wheelie
+  or waiting); tricks, mini-turbo bonuses and celebrations keep the seated legs;
+- each arm is solved with two-bone IK to its controller grip, its length fitted to the reach, its
+  sleeve at 65% of the model's thickness and its hand at half size, placed by one of 24 built-in
+  palm profiles, one per standard character, recorded in heurazy's calibration workshop (a
+  standard rig without a profile, such as a custom character, gets a generic wrist offset). The
+  profiles were recorded on another runtime's controller grip, so the grip is first turned about
+  the forearm (its +Y) by `body_ik_left_hand_roll` and `body_ik_right_hand_roll`, -180 to 180
+  degrees, positive counter-clockwise as the player looks along the arm: 90 on the left and -90 on
+  the right by default, mirrored, from a Quest 3 test (**Character hand rotation** in F10 → Camera,
+  the headset panel and the Quest
+  launcher). A rig without a profile takes its wrist offset from the first tracked frame, so the
+  turn changes little there;
+- the head, and Toadette's separate hair, collapse at their pivot.
+
+It then re-runs the skinning for those matrices, calls the original `CalcView`, and restores the
+original palette and its attributes, so gameplay, physics, the other racers and network data never
+see them. Being a new native registration, it needs both games retranslated, as
+`Launcher/LocalBuild.ps1` does.
+
+**Hands.** The cockpit draws no VR glove or hand mesh for a hand the character draws, but still
+draws what that hand carries, the held item. Which hands the character drew travels
+with the sealed guest frame (`AuroraCockpitItem::characterHands`, applied to
+`AuroraCockpitHand::characterHand` for the replayed frame), so a glove is hidden on exactly the
+frames whose character draws that hand. The arm follows the controller pose sampled for the game
+frame, while the held item stays on the controller pose of each displayed frame, so in fast motion
+(a throw swing) the item can lead the character's hand by about a frame. A bare tracked hand has no
+controller grip, so with tracked hands on its palm joint stands in for one: turned into the grip's
+axes (`hand_tracking::GripFromPalm`: the fingers lie along grip -Y as along palm -Z, and the grip's
++X is the palm normal, away from the palm on the left hand and into it on the right), it places the
+character's hand by the same palm profiles, and the tracked-hand mesh is hidden like a glove. The
+character's hands are rigid models with no finger bones, so they follow the hand, not its fingers;
+a character without a body (a Mii) keeps the tracked-hand mesh.
+
+The seated skeleton is latched once per driver and model, at the first frame the body is drawn
+(normally the end of the race intro, in the waiting pose). A recenter or a settings change keeps it,
+as a recenter keeps the cockpit's seated eye, measured from the same pose, so the view stays at the
+character's head;
+a new race, a driver change or a new kart takes it again. The pose is solved once per seat latch
+(see when the seat is read in [The first-person camera](#the-first-person-camera)): further CalcView
+calls under the same latch only set the palette again, and a frame the game catches up on, which
+latches twice, poses the body again for the simulation step its draws show.
+
+`mkw_vr_body_ik_tests` covers the leg-animation gate, the seated limbs, the profile keys and all 24
+palm profiles, the reach fit, the IK solve, the wrist placement, segment thinning, alignment and
+the rig classification.
+
+**Cost on a Quest 3** (2026-10-08, base game, Birdo at the start of the first Grand Prix race with
+the CPUs racing, controllers idle, GPU clock fixed at 492 MHz; `body_ik` switched live in one session,
+8 rounds of 20 s with the order swapped each round): the compositor's App GPU time went from 6.80 to
+7.11 ms a frame (GPU 56.7% to 59.3%), the driver being drawn in both eyes again; CPU 48.2% against
+46.1%, so no measurable CPU cost. The game held 60 FPS and the headset 72 both ways. simpleperf
+puts the body's own work at about 0.17% of the game thread.
+
 ## Presentation policy
 
 The runtime deliberately fails safe instead of guessing which Mario Kart camera is active:
@@ -808,12 +1051,33 @@ The runtime deliberately fails safe instead of guessing which Mario Kart camera 
   however complete the observations are. Changing it advances the safety generation like any
   other change of presentation, and the pacing thread still treats that race as a race: pipeline
   caches are not stored mid-race on the virtual screen either.
+- `flat_race_intro` sets the policy's `race_intro_on_screen`, and a race whose intro is still
+  pending stays on the virtual screen with it. The first-person module publishes the intro state
+  (`MkwVRPolicySetRaceIntroPending`): pending at every RaceScene entry and exit (the exit observer
+  also fires early in a race the game goes on drawing: `exited RaceScene` is logged before
+  `race intro over`), over when
+  `RaceCameraChoice` sees the stage leave the course preview, or when the stage stays unreadable
+  for 300 frames. Both changes advance the safety generation, and the pacing thread counts an
+  intro on the screen as a race for the pipeline-cache store, as it does a `flat_screen` race.
 - `immersive_window` is not a policy state: the race is `ImmersiveRace` either way, and only the
   packet and the layer that shows it carry the window.
 
 Aurora records the original GX frame once and replays it for both OpenXR eyes. Perspective GX draws
 receive asymmetric headset projections, while the game's 2D layer goes on a fixed virtual screen
 (see below). Menus and unsafe whole scenes use the virtual-screen path.
+
+An eye folds its view into a perspective draw's position and normal matrices, not into the matrix
+a texture-coordinate generator reads. NW4R's projection mapping casts a texture from the camera:
+its texgen takes the vertex position through `GX_PNMTX0`, the same view-space matrix the vertex
+uses, and then the camera's projection as its post-transform matrix (`G3DState`'s scene-dependent
+texture matrices, 0x80063870). Rainbow Road's road reflection, Coconut Mall's glass and Moonview
+Highway use it, 84 draws over the disc. Aurora stages that texgen's copy apart from the current
+position matrix, and the eyes leave it as recorded. When the eye's view was folded in, the texture
+was cast from the headset and stayed still in view as the head turned. Now it stays where the game
+camera casts it, and both eyes see it on the surface. The game's camera is used even in first
+person, as for env-camera mapping, whose `GX_TEXMTX` matrix replay never changes. A draw with
+per-vertex matrix indices shares one staged matrix between both readers and keeps the old
+behaviour; none of the 84 has them.
 Head pose is sampled by the OpenXR pacing thread, while Aurora's frame worker consumes a
 short-lived immutable stereo packet. Each sealed GX frame and immersive packet carry the same
 policy-generation tag; a mismatch is rendered in mono and the acquired XR frame is canceled, so an
@@ -853,6 +1117,64 @@ the scene anchor to both eyes. Native offscreen effects and the 2D HUD retain th
 updates. A mid-frame EFB readback invalidates retained GPU data; a policy-tag mismatch rejects
 the replay. Missing matches use current transforms, and stalls clamp at the last known pose
 instead of extrapolating. The ordinary desktop interpolation settings remain independent.
+
+### Scene playback
+
+`aurora::stereo::ScenePlaybackClock` (`aurora-main/lib/stereo_interpolation.hpp`) chooses the
+scene time each headset image shows. Until 2026-11 it was the frame worker's own wake time on a
+clock anchored at the seals, so every step carried the worker's scheduling jitter: a PS VR2 at
+120 Hz logged scene steps of 7.1-9.6 ms (median per-second range, 972 windows) for an 8.33 ms
+refresh, and the GPU smoke test 7.8-8.9 ms at 120 Hz, 10.1-12.2 at 90 and 13.1-14.7 at 72.
+The desktop interpolation has no such jitter: it draws its slots at fixed fractions and
+presents each at a scheduled deadline (`slotPresentDeadline` in `aurora.cpp`).
+
+Each image now advances the scene by its display-time step (`AuroraStereoFrame::displayTimeNanos`
+and `displayPeriodNanos`, from `predictedDisplayTime` and `predictedDisplayPeriod`). A step that
+is not a whole number of display periods, or that disagrees with the render step by more than
+three quarters of one (the runtime moved its prediction horizon, as Virtual Desktop does), is
+replaced by the render step. A backend whose display times are the compositor's own
+presentation slots sets `AuroraStereoFrame::exactDisplayTimes` (only the Apple Vision Pro's
+Metal backend, whose provider reports CompositorServices' presentation time). There a
+disagreement means the image was rendered late, not shown late, so the display step stands:
+with the render step, a pacing thread or frame worker that started an image about 10 ms late
+moved the scene 20-23 ms in that image and almost none in the next, while the image was still
+shown in its slot. A late image that sees a seal an on-time one would not have can still only
+show that scene's start, early.
+
+Only the newest pair of game frames is retained, so an image can only blend within the window
+that is newest when it renders: a sample before that window's start shows the previous frame
+early, and one past its end holds the newest frame. Whether an image rendered before or after a
+seal therefore still matters, and the clock keeps the moment playback crosses into a new window
+near the seals. It starts as if each blend began at its seal. After a second without a
+correction it moves playback, by at most 2% of a display period per image, halfway towards
+whichever end of the window had more room (measured per seal cycle, by its closest sample to
+each end, and the sixth-closest cycle counts, so a few hitched frames do not move it). When the
+seals move for good (a clamp deeper than 2 ms in three of the
+last six seal cycles, all on one side, as when a scene gets heavier or shader compilation ends),
+playback is set to the clamped end at once, which changes nothing on screen because the image
+shows that end anyway. A cut, a restarted producer schedule or host clock, or playback a whole
+game frame behind starts it again.
+
+In the GPU smoke test (D3D12, 1000 draws) the scene now steps exactly 8.33, 11.11 and 13.89 ms
+at 120, 90 and 72 Hz once warm, apart from 2% recentring steps.
+
+On the headsets (2026-11-12, v0.9.4) a temporary build ran the former clock beside the new one
+and alternated them every 11 s in one session, swapping the order each round. Each image's
+scene step was compared with its display step:
+
+| | PS VR2, SteamVR, 120 Hz, `--race-cpu` | Quest 3, 72 Hz, first GP race |
+|---|---|---|
+| Mean error, wake-time clock | 0.42 ms (8885 images) | 0.71 ms (7252 images) |
+| Mean error, display-time clock | 0.087 ms (8285 images) | 0.12 ms (6524 images) |
+| Steps off by over 1 ms, wake / display | 14.1% / 2.5% | 24.6% / 7.9% |
+
+Every display-clock slot beat every wake-clock slot on both headsets. What remains are images
+clamped at a window end, where the game's seals vary by more than the room playback has on
+either side of them (about 1.3-1.5 ms on the Quest at 72 Hz). An image whose render can fall
+on either side of a seal keeps an error of up to half the render jitter; the unit tests measure
+the rest (`StereoInterpolation.Playback*`, `SealJitterIsSplitAroundTheSeals`,
+`SealsThatMoveForGoodAreFollowedWithinAFewSealCycles`, `SingleHitchesHoldOnlyTheirOwnImages`). Retaining one more game frame would let
+playback sit a frame behind with room on both sides, at the cost of a frame of scene latency.
 
 Matched rigid draws retain transform history through rotations over 90 degrees per game frame
 (such as spinning kart tires); large spins use spherical interpolation to preserve angular speed
@@ -1053,7 +1375,7 @@ the nose. Its rings are angles from that direction (`aurora-main/lib/gfx/foveati
 | `high` | within 18° | 18° to 34° | beyond 34° |
 
 The HUD is drawn in the same render pass as the world and is foveated with it. `low` and `medium`
-keep the default HUD screen (2.4 m wide at 2 m) at half rate or better while you look straight
+keep the HUD screen (2.5 m wide at 2 m by default) at half rate or better while you look straight
 ahead; `high` coarsens its corners. Menus and every other virtual screen, the settings panel, and
 anything drawn outside an immersive race are never foveated.
 
@@ -1084,13 +1406,13 @@ interleaved within one session (`docs/quest-port.md` has the method).
 | 0.8 (1344x1408) | 5.82 ms | 5.11 ms | 5.09 ms | 5.36 ms | 5.11 ms |
 | 1.3 (2184x2288) | 6.32 ms | 5.81 ms | 5.33 ms | 5.00 ms | 4.56 ms |
 
-At the Quest's default 0.8 an eye's time goes mostly to geometry and to storing its tiles at full
+At the Quest's former default 0.8 an eye's time goes mostly to geometry and to storing its tiles at full
 resolution. The Wii's shading is cheap, so foveation saves nothing measurable there, although the
 density map verifiably applies (4x4 blocks at the view's edges on High). At higher render scales it
 takes 8 to 22% off the eyes, which is where it earns its keep, bought with a softer periphery. The
-Quest defaults to `medium` all the same: it costs nothing measurable at 0.8, it is already on when
-the render scale is raised, and a session launched with a level can change it live, where one
-launched with `off` needs a restart. The Quest's GPU applies the density per screen tile, and inside a
+Quest defaulted to `medium` all the same until 2026-10-22, when its defaults became its tester's
+settings, foveation `off` at render scale 1.0; a session launched with a level can change it live,
+where one launched with `off` needs a restart. The Quest's GPU applies the density per screen tile, and inside a
 reduced-rate tile it also samples textures one level blurrier per halving. Most surfaces hide it,
 but fine animated detail does not: on Retro Rewind's swamp goo the tiles show as squares where the
 ripples give way to a smoother look. It is no fix for a heavy track: on Retro Rewind's SNES Ghost Valley
@@ -1108,6 +1430,95 @@ to 128 maps per eye, one per cell looked at, and binds a new one once
 its upload completes, the previous map staying bound meanwhile. Without a tracked gaze (a blink, no
 tracker, the setting off) the map is the forward one above, unchanged. The README's How it works
 covers the Steam Frame.
+The geometry side has since been cut by the eye's last pass discarding its depth and stencil and by
+the resident geometry cache with native vertex input (`[video] deindex_vertices`, `geometry_cache_mb`,
+`native_vertex_input`, on by default on the Quest and the Vision Pro, opt-in on the PC): the course's and karts' display
+lists are resolved once into flat records in a GPU buffer and drawn through the vertex-input stage
+instead of decoded per vertex in the shader. At Luigi Circuit both eyes went from 6.7 to 4.6 ms and
+the frame's GPU time from 9.5 to 7.2 ms; `docs/quest-port.md` has the method and the per-step numbers.
+Since then the Quest also binds Dawn's own device to the session (`[vr] direct_presentation`, a
+further 3 ms of the frame's GPU time) and draws both eyes in one Vulkan multiview pass
+(`[vr] multiview`: both eyes 4.3 to 3.9 ms, the frame worker's encode 3.3 to 2.5 ms); the `fpslog`
+GPU line then shows one `eyes` figure instead of `eyeL` and `eyeR`. In that pass every GX draw binds
+its pair of eye uniforms, indexed by the view; a draw the eyes keep on its recorded transforms, such as
+the dynamic shadows' tint quad, binds two copies of the uniform it recorded with.
+
+### On the Vision Pro
+
+visionOS foveates by itself, with the wearer's gaze: with `foveation` on, the app asks
+CompositorServices for a foveated layer (`isFoveationEnabled` in
+`visionos/App/ImmersiveGameView.swift`, only where `supportsFoveation` says the device can). Each
+drawable then carries one rasterization rate map per view, a logical screen larger than the texture
+it is drawn into, at full density where the wearer looks and coarser towards the edges. Measured on
+the device (visionOS 27, 2026-11-29) at the default render quality: a 4493x3604 logical screen in
+1856x1792 physical pixels, in 32x32 tiles. An unfoveated layer gets a uniform 1888x1792 texture, so
+the gaze area holds about 2.4 times the pixels across and twice the pixels down.
+
+An immersive race's eyes are drawn through those maps. The Metal backend hands each eye's map to
+Aurora with the frame's targets (`AuroraMetalStereoTarget` in `aurora/metal_interop.h`). Aurora binds
+it to a second view of the eye texture and replays the eye in the map's logical screen, so every
+viewport and scissor of the replay is in its pixels (`attach_eye_rate_map` in
+`aurora-main/lib/aurora.cpp`, through `ReplayTarget::size`); a mapped eye's first render pass clears
+it, since the texture's previous image is laid out by another frame's map. Dawn has no rate maps of
+its own, so the Vision Pro links a Dawn built with Aurora's Metal patch
+(`aurora-main/patches/dawn/apply_metal.py`, `aurora_rrm.inc`, the C ABI in
+`include/aurora/dawn_rrm_abi.h`). The patch captures the binding when a render pass is begun (the
+map changes every frame, and Dawn records Metal commands only at submit), sets the map on the pass,
+starts the pass with the logical screen as viewport and scissor, and checks scissors against it. The
+release tells the backend which eyes were drawn through their map, and the provider reads each such
+image back through that map's decoder (`rasterization_rate_map_decoder` in
+`xr_visionos_compositor.mm`). The immersive window, the virtual screen and the settings panel stay
+uniform.
+
+On a foveated layer `render_scale` no longer sizes the eyes: they are as large as the drawables'
+textures, and each frame's map decides how much of that is drawn. On visionOS 26 and later the scale
+drives the layer's render quality instead, which sets the maps' physical size: the system's default
+quality (0.435 on the device) times the scale, which the system eases into, live from the slider. The
+layer is allocated for the default quality, or for the scaled one when the scale is above 1; that
+takes effect from the next race's space. The quality has a floor: at 0.25 (quality 0.109) each eye
+was 1536x1440, the size the lower settings share (where the floor starts between 0.25 and 1.0 is not
+measured). Before visionOS 26 the system's own quality applies. In a foveated space the immersive
+window and the virtual screen are drawn at the drawables' full size as well.
+
+At the default quality each eye draws 1856x1792 pixels, 1.75 times the 1416x1344 of `render_scale`
+0.75 on a uniform layer. The frames that missed visionOS's rendering deadline went up with it at first,
+but a lap at the lowest quality missed as many, and the misses turned out to come from the frame
+schedule and the geometry's cost rather than from the eye size (`docs/visionos-port.md`, "GPU
+deadlines"). Since the frames start earlier and the geometry cache is on, a lap at the default quality
+missed 5.9 frames in 1000, and 0.2 once the next eyes waited for each composite and the frame start
+followed the misses.
+
+Under a map Metal counts a pass's viewport and scissor rectangles in the logical screen's pixels,
+and gives a fragment its position (`[[position]]`) in physical pixels. A test pass on the device
+showed both: a scissor 928 pixels wide covered the 83 physical columns that the left 928 logical
+pixels map to, and each fragment read its physical position. GX fog range adjustment
+(`aurora-main/lib/gx/shader.cpp`), the one eye-pass shader feature that reads it, therefore bends
+with the map; it already compares eye pixels with the game's EFB width in every eye.
+
+The run log has, per immersive space, `[mkw-visionos] layer: foveation` (on or off, asked for,
+supported), `layer: default render quality` and `render quality` (asked of the layer), the backend's
+"the layer is foveated" line; and once a second at most while they change, one
+`foveation, view N` line per view (the drawable's sizes) and Aurora's "eye drawn through rate maps"
+(the logical and physical size each eye was drawn at).
+
+## Voice chat in the headset
+
+Voice chat (Retro Rewind rooms, `docs/voice-chat.md`) has its own tab in the headset panel. Two parts
+are VR-specific:
+
+- **Positional voices** (`[voicechat] positional`, on). In a race each voice comes from its
+  player's kart, placed through the same chain the eyes use: the scene's camera, the first-person
+  anchor when it is engaged, then the head rotation the pacing thread built this frame's eyes with
+  (`vr/openxr_voice.h`, published from `BuildPublishedFrame`). Plain stereo panning with a gentle
+  roll-off; centred outside races.
+- **The badge.** The desktop overlay's who-is-talking list reaches the headset on menu screens. In
+  an immersive race a small badge is laid on the race's 2D screen at its left edge, through a second
+  overlay slot beside the settings panel's (`aurora_imgui_set_stereo_badge`, drawn by
+  `stereo_overlay::composite_immersive`). It is drawn into the eyes even in panel layer mode, never
+  as a compositor layer, hidden while the panel is open, and exists only while someone talks or for
+  3 s after mute or deafen changed: otherwise there is no ImGui frame, no pass and no composite.
+- **Push to talk** in VR is holding the left thumbstick in (`talk_mode = "push_to_talk"`); the
+  default is voice activation, with mute and deafen in the Voice tab.
 
 ## Diagnostics
 
@@ -1145,9 +1556,28 @@ When it is on, `console.log` receives lines tagged `[runtime] [xr-diag]`
   these counts do not measure GPU time. `max-rejected` is the highest rejection count
   observed during the window. `scene-step` gives minimum/maximum forward scene-time
   advancement per sample in milliseconds; steady 90 Hz scene motion should advance about
-  11.11 ms each time, even when every submission is fresh. Enable the same renderer log with
+  11.11 ms each time, even when every submission is fresh. The `playback` group describes the
+  scene playback clock (see "Scene playback"): `room` is the lowest distance of a sample from
+  the start and from the end of its blend window (negative: shown early or held by that much;
+  `0.00` with `previous` counts right after a snap is samples exactly on a window start, the
+  right scene), `delay` the latest display time minus scene time, `shifted` and `snapped` the
+  samples recentred gradually or at once, and `display-irregular` / `horizon-jumps` the display
+  steps replaced by render steps. Enable the same renderer log with
   `debug.wiicompiled.fpslog=1` on Android, or `AURORA_VR_MOTION_LOG=1` in the environment
   before launching a host that does not use OpenXR.
+
+  Each `[vr-motion]` line is followed by a `[vr-worker]` line about the same window: what the
+  headset images waited on before Aurora's frame worker rendered them. `images` and `late` count
+  the images and those started more than 5 ms after their packet. `wake` is the longest wait for
+  the worker to take a packet: it cannot while it runs a game frame's cycle. `lock-wait` is the
+  longest wait for the renderer lock, which a GX drain holds for its whole chunk, and `render` is
+  the longest render up to its submission. `cycles`, `long` and `longest` describe the game-frame
+  cycles (over 5 ms is long), with the longest one's stages: `seal`, `permit` (waiting for the
+  producer to begin its next frame), `prepare` and `encode`. `gx-lock-hold` is the longest a GX
+  drain held the renderer lock. `sealed A to B ms from the boundary` gives the earliest and the
+  latest a game frame was sealed relative to the retrace boundary it belongs to (negative: before
+  it): the spread is what scene playback has to absorb, a third of a display period at 100 Hz and
+  half of one at 90 Hz. All are wall times.
 
   `camera-separated=true` confirms the frame used the published scene camera and the separate
   camera/object interpolation path. If false during a single-player race, include that in the
@@ -1257,7 +1687,9 @@ revision on a machine with Visual Studio 2022, Python 3.12+ and CMake, and write
 (revision, ABI, DLL hash). `Launcher/Prepare-Dependencies.ps1 -DawnVulkanPackage <dir>` installs it as
 `dawn_prebuilt` in a fresh dependency destination after checking that provenance; re-harvest
 `native_prebuilt` afterwards because the archives are pinned to the Dawn DLL hash. The runtime
-build also fetches Vulkan headers (`vulkan_headers` dependency).
+build also fetches Vulkan headers (`vulkan_headers` dependency). The Quest's statically linked Dawn
+(`android/Build-QuestDawn.ps1`) carries the same patches, and its direct presentation
+(`docs/quest-port.md`) calls the same ABI directly.
 
 **Startup.** `QueryGraphicsRequirements` loads `xrGetVulkanGraphicsRequirements2KHR`,
 `xrCreateVulkanInstanceKHR`, `xrCreateVulkanDeviceKHR` and `xrGetVulkanGraphicsDevice2KHR`, then
@@ -1290,7 +1722,7 @@ custom DLL's ABI through three borrowed-image copy/readback cycles; run it with 
 | --- | --- |
 | Windows D3D12 | Implemented: same-adapter, same-device asynchronous OpenXR submission. |
 | Windows Vulkan | Implemented, opt-in (`video.graphics_api = "vulkan"`): the runtime creates Dawn's Vulkan instance and device through `XR_KHR_vulkan_enable2`, eyes are copied on the same queue, and Dawn's device guard is held around the four queue-touching OpenXR calls. Needs the custom Dawn from `Launcher/Build-DawnVulkan.ps1`. Raced on SteamVR/PSVR2 at the headset's full rate; other runtimes unexercised. See [Windows Vulkan](#windows-vulkan). |
-| Android Vulkan (Meta Quest) | Implemented and running on a Quest 3: the OpenXR side owns its own Vulkan device (`XR_KHR_vulkan_enable2`, `XR_KHR_vulkan_enable` fallback) and shares eyes with Dawn through `AHardwareBuffer`s ordered by sync-fd fences. Controllers arrive through OpenXR actions as a virtual SDL gamepad. See `docs/quest-port.md`. |
+| Android Vulkan (Meta Quest) | Implemented and running on a Quest 3. Since 2026-10-07 it binds Dawn's own Vulkan device to the session through the same custom-Dawn ABI as the Windows binding (`openxr_vulkan_direct.cpp`, `[vr] direct_presentation`) and draws the eyes straight into the swapchain images, which took the compositor's App GPU time from 8.2 to 5.1 ms on a Luigi Circuit race; with the setting off, or a Dawn without the hooks, the OpenXR side owns its own Vulkan device (`XR_KHR_vulkan_enable2`, `XR_KHR_vulkan_enable` fallback) and shares eyes with Dawn through `AHardwareBuffer`s ordered by sync-fd fences. Controllers arrive through OpenXR actions as a virtual SDL gamepad. See `docs/quest-port.md`. |
 | Android Vulkan (Steam Frame) | The same backend in the `steamFrame` flavour, for SteamVR's Android runtime under Lepton: Frame controller profile, 120 Hz request, eye-tracked foveation. Blocked on the headset: Lepton's Turnip exposes no AHardwareBuffer or fd external memory, so the eyes cannot cross devices. The native build below is the supported route. See the README, How it works. |
 | Linux Vulkan (Steam Frame, SteamOS) | Implemented and played on a Steam Frame (beta): the Windows Vulkan design compiled for Linux, so the runtime creates Dawn's own instance and device and the eyes are copied on Dawn's queue with no sharing. Adds the Frame controller profile, 120 Hz and gaze-centred foveation. Needs a Dawn built with Aurora's patches (`Launcher/build-dawn-linux.sh`), then `Launcher/local-build.sh --openxr --dawn-package <dir> --headset steam_frame`. See the README, Quick start. |
 | Other platforms | Not wired yet. |
@@ -1309,7 +1741,9 @@ The optional Windows GPU test `efb_ram_lifetime_smoke` exercises that allocation
 format/size changes. It fails with the former callback write and passes with deferred publication.
 
 The GX tests cover retained transform endpoints with desktop interpolation off and continuous
-sampling at 72/90/120 Hz. `mkw_frame_interpolation_pacing_tests` covers fixed-rate scheduling,
+sampling at 72/90/120 Hz, and drive the scene playback clock with a simulated 60 Hz producer
+and headset (render jitter, seal jitter, prediction-horizon jumps, load changes, stalls),
+checking each image's step against its display step. `mkw_frame_interpolation_pacing_tests` covers fixed-rate scheduling,
 live changes, stalls and configuration migration; `mkw_openxr_replay_tests` exercises swapchain
 ownership and retained-layer submission without a headset.
 
@@ -1373,7 +1807,14 @@ ends, including mid-frame flushes, so live setting changes cannot invalidate pen
 
 ## Current limitations
 
-- Only the project's supported PAL `RMCP01` translation has race instrumentation addresses.
+- Only the PAL `RMCP01` manifest (`projects/mkwii/recomp.yml`) declares the race
+  instrumentation observers. NTSC-U `RMCE01` and NTSC-J `RMCJ01` builds (upstream's region
+  support) therefore never leave the virtual screen: no immersive race, first-person camera or
+  cockpit. The VR runtime code names every guest address by its PAL identity (`MKW_GADDR`,
+  `MKW_GUEST_FUNC`), so those builds read the right memory. Where `guest_versions.inc` knows no
+  counterpart (NTSC-U's ClipInfoMgr constants table and the bike-handle vtable, both in StaticR
+  data) the feature falls back: the game's own `ClipInfoMgr::UpdateScreenInfo` runs before the
+  object-culling plane override, and no handlebar is recognised. Untested on NTSC discs.
 - The tracked controllers are always Player 1's Wii Remote; there is no left-handed swap, and only
   the Touch and simple controller profiles have suggested bindings. The Wii Remote presentation
   still needs headset validation: cursor direction and roll, trick/wheelie motion, rumble strength
@@ -1387,6 +1828,8 @@ ends, including mid-frame flushes, so live setting changes cannot invalidate pen
   that race the driver's eye was never calibrated, so the fallback placed the wheel centre about
   13 cm above eye level. Bikes and Quacker, and the PC, are still unvalidated. Hand steering needs
   analog grips (Touch); the simple controller profile cannot grab.
+- The character body and the camera modes are not yet validated in a headset in this port, on the
+  PC or the Quest, and the body's CPU cost on the Quest is not yet measured.
 - The headset settings panel has no laser beam, only the cursor on the panel itself, and text fields
   cannot be typed into without a keyboard.
 - On the PC the immersive window renders the whole eye and only masks it, so it costs what a fully

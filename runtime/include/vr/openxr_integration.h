@@ -96,6 +96,8 @@ OpenXREyeResolution OpenXRGetEyeResolution(float scale) noexcept;
 // Live scene interpolation at the headset's own display deadlines.
 // 0 = Off, 1 = Auto, otherwise 72/90/120 as a rendering-rate ceiling.
 void OpenXRSetFrameInterpolationFps(uint32_t target) noexcept;
+// [vr] refresh_rate, applied live: 0 is the rate the session started at.
+void OpenXRSetDisplayRefreshRate(uint32_t hz) noexcept;
 bool OpenXRFrameInterpolationAvailable() noexcept;
 
 // This session started with XR_EXT_hand_tracking, so [vr] hand_tracking applies

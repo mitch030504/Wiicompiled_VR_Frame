@@ -163,7 +163,7 @@ cat > "$manifest" <<EOF
   "SourceSha256": "$archive_hash",
   "PatchSha256": "$patch_hash",
   "AuroraVulkanAbi": 1,
-  "AuroraFdmAbi": 1,
+  "AuroraFdmAbi": 2,
   "Platform": "linux-$(uname -m)",
   "Compiler": "$compiler_id",
   "Flags": "${flags[*]}",

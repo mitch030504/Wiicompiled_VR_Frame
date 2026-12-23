@@ -790,21 +790,17 @@ struct DlMayContainDrawVisitor {
 
     bool OnNop(uint8_t) { return true; }
     bool OnBpReg(const uint8_t*, uint32_t) { return true; }
-    // An array base/stride write means the list is setting up indexed geometry.
-    bool OnCpReg(const uint8_t*, uint8_t reg, uint32_t) { return !(reg >= 0xA0 && reg <= 0xBF); }
+    // CP writes must reach the HLE vertex state, and indexed XF loads need their
+    // array resolved, so neither may be passed through raw.
+    bool OnCpReg(const uint8_t*, uint8_t, uint32_t) { return false; }
     bool OnXfReg(const uint8_t*, uint32_t) { return true; }
-    bool OnIndexedXf(const uint8_t*, uint8_t, uint32_t) { return true; }
+    bool OnIndexedXf(const uint8_t*, uint8_t, uint32_t) { return false; }
     bool OnInvalidateVertexCache(uint8_t) { return true; }
     // Draw opcodes reach this too (kHandlesDraw is false): a draw opcode, or a
     // command byte this walker does not model, both mean "assume it draws".
     bool OnUnknownCommand(uint8_t) { return false; }
-    bool OnCallDisplayList(uint32_t addr, uint32_t size, int depth) {
-        if (addr == 0 || size == 0) return true;
-        const uint8_t* nested = static_cast<const uint8_t*>(GuestToHostPtr(addr, size));
-        if (!nested) return false;
-        DlMayContainDrawVisitor child;
-        return WalkDisplayList(nested, size, child, depth + 1);
-    }
+    // Aurora skips nested calls, so the child has to be flattened.
+    bool OnCallDisplayList(uint32_t addr, uint32_t size, int) { return addr == 0 || size == 0; }
 };
 
 static bool DisplayListMayContainDraw(const uint8_t* data, uint32_t nbytes) {
@@ -1202,6 +1198,27 @@ static void SubmitLytDrawPacket(const uint8_t* packet, uint32_t packetBytes) {
     SyncAppliedVtxStateFromHleReal();
 }
 
+// A span inside one fully mapped 1 MiB page resolves straight from the page bias, the pointer
+// Contains + GuestToHostPtr would give after two table lookups.
+static const uint8_t* ResolveDisplayListArray(uint32_t base, uint32_t span) {
+#if !defined(__APPLE__)
+    // macOS has to keep GuestToHostPtr's canonical alias, which is the GX resource identity there.
+    if (base != 0 && span != 0) {
+        const uint32_t page = base >> MemoryInline::kPageShift;
+        const uint32_t last = base + span - 1u;
+        if (last >= base && (last >> MemoryInline::kPageShift) == page) {
+            if (const uintptr_t bias = MemoryInline::g_fullPageBias[page]; bias != 0) {
+                return reinterpret_cast<const uint8_t*>((bias - 1u) + base);
+            }
+        }
+    }
+#endif
+    if (!Memory::Contains(base, span)) {
+        return nullptr;
+    }
+    return static_cast<const uint8_t*>(GuestToHostPtr(base, span));
+}
+
 static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX_ATTR>& maxIdx,
                                             const std::array<bool, GX_VA_MAX_ATTR>& sawIdx,
                                             GXVtxFmt vtxfmt,
@@ -1227,11 +1244,7 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
         }
         const uint32_t span = (count > 0) ? (static_cast<uint32_t>((count - 1u) * arr.stride) + elemSize) : 0u;
         const bool needsPack = arr.stride > 0xffu;
-        if (!Memory::Contains(arr.base, span)) {
-            ok = false;
-            continue;
-        }
-        const uint8_t* hostPtr = static_cast<const uint8_t*>(GuestToHostPtr(arr.base, span));
+        const uint8_t* hostPtr = ResolveDisplayListArray(arr.base, span);
         if (!hostPtr) {
             ok = false;
             continue;
@@ -1268,11 +1281,7 @@ static bool ApplyAuroraIndexedXFArraysForDisplayList(const std::array<uint32_t, 
             continue;
         }
         const uint32_t span = maxXfIdx[attr] * arr.stride + bytes;
-        if (!Memory::Contains(arr.base, span)) {
-            ok = false;
-            continue;
-        }
-        const uint8_t* hostPtr = static_cast<const uint8_t*>(GuestToHostPtr(arr.base, span));
+        const uint8_t* hostPtr = ResolveDisplayListArray(arr.base, span);
         if (!hostPtr) {
             ok = false;
             continue;

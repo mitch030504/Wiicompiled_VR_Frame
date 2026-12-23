@@ -53,7 +53,8 @@ public:
     std::unique_lock lock(mutex_);
     // ProcessEvents is still serviced between waits for implementations that
     // need it. A spontaneous completion wakes immediately, without polling.
-    changed_.wait_for(lock, std::chrono::milliseconds(1), [&] { return state_ != BufferMapState::Mapping; });
+    changed_.wait_for(lock, std::chrono::milliseconds(1),
+                      [&] { return state_ != BufferMapState::Mapping; });
   }
 };
 

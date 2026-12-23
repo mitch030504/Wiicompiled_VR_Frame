@@ -6,8 +6,9 @@ import org.junit.Test
 
 /**
  * The launcher and the runtime edit the same Config.toml, so the line editor
- * must place keys exactly where RuntimeConfigFile::WriteSetting does and read
- * only what the runtime's toml11 lookups accept.
+ * must keep every line it does not edit, place keys where the runtime's former
+ * line-based WriteSetting did, and read only what the runtime's toml11 lookups
+ * accept.
  */
 class TomlConfigTest {
 
@@ -122,6 +123,31 @@ class TomlConfigTest {
         assertNull(config.integer("vr", "first_person_hidden_model"))
         assertNull(config.number("vr", "world_units_per_meter"))
         assertNull(config.number("vr", "hud_distance_meters"))
+    }
+
+    @Test
+    fun removesAKeyWithTheCommentsAboveItAndOnlyInItsSection() {
+        val config = TomlConfig.parse(
+            """
+            [video]
+            render_scale = 2.0
+
+            [vr]
+            enabled = true
+            # Live.
+            # Two lines.
+            render_scale = 1.0 # trailing
+            passthrough = false
+            """.trimIndent() + "\n",
+        )
+        config.remove("vr", "render_scale")
+        config.remove("vr", "absent")
+        config.remove("audio", "volume")
+        assertEquals(
+            "[video]\nrender_scale = 2.0\n\n[vr]\nenabled = true\npassthrough = false\n",
+            config.text(),
+        )
+        assertNull(config.number("vr", "render_scale"))
     }
 
     @Test

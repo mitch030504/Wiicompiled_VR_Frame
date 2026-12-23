@@ -5,6 +5,7 @@
 #include "gfx/clear.hpp"
 #include "gfx/common.hpp"
 #include "gfx/depth_peek.hpp"
+#include "gfx/stereo_multiview.hpp"
 #include "gfx/efb_ram_copy.hpp"
 #include "gfx/tex_copy_conv.hpp"
 #include "gfx/tex_palette_conv.hpp"
@@ -15,6 +16,7 @@
 #include "webgpu/gpu.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -34,6 +36,9 @@ std::optional<aurora::gx::DrawData> s_lastGxDraw;
 bool s_trackDrawCommands = false;
 bool s_useRealVertexFormatHelpers = false;
 std::deque<std::vector<uint8_t>> s_uniformAllocations;
+std::optional<uint32_t> s_stagingAdmissionsBeforeRefusal;
+bool s_stagingRefused = false;
+uint64_t s_stagingSplitCount = 0;
 } // namespace
 
 // --- aurora::g_config ---
@@ -79,6 +84,9 @@ wgpu::Buffer g_indexBuffer;
 wgpu::Buffer g_storageBuffer;
 uint32_t g_drawCallCount = 0;
 uint32_t g_mergedDrawCallCount = 0;
+MergeBreakCounts g_mergeBreaks{};
+MergeBreakCounts g_sealedMergeBreaks{};
+std::atomic<bool> g_countMergeBreaks{false};
 } // namespace aurora::gfx
 
 namespace aurora::webgpu {
@@ -301,6 +309,52 @@ Range push_indices(const uint8_t* data, size_t length) {
 }
 Range push_uniform(const uint8_t* data, size_t length) { return {}; }
 Range push_storage(const uint8_t* data, size_t length) { return {}; }
+
+// --- Geometry cache stubs (gfx/geometry_buffer.hpp): a capacity the tests set, the uploads and 32-bit indices
+// recorded, the index staging offset running so consecutive cached draws stay contiguous. ---
+namespace {
+uint64_t s_geometryCapacity = 0;
+std::vector<std::pair<uint32_t, uint32_t>> s_geometryUploads; // destination offset, size
+std::vector<uint8_t> s_lastGeometryUploadBytes;
+std::vector<uint32_t> s_lastPushedIndices32;
+uint32_t s_indexStagingOffset = 0;
+} // namespace
+void set_geometry_buffer_capacity_mb(uint32_t mb) noexcept { s_geometryCapacity = static_cast<uint64_t>(mb) << 20; }
+uint64_t ensure_geometry_buffer() noexcept { return s_geometryCapacity; }
+uint64_t geometry_buffer_capacity() noexcept { return s_geometryCapacity; }
+bool queue_geometry_upload(uint32_t offset, const uint8_t* data, uint32_t size) {
+  s_geometryUploads.emplace_back(offset, size);
+  s_lastGeometryUploadBytes.assign(data, data + size);
+  return true;
+}
+StagingStats g_stagingStats;
+namespace {
+size_t s_vertexStagingRoom = VertexBufferSize;
+size_t s_indexStagingRoom = IndexBufferSize;
+} // namespace
+size_t vertex_staging_room() noexcept { return s_vertexStagingRoom; }
+size_t index_staging_room() noexcept { return s_indexStagingRoom; }
+void staging_overflow_abort(size_t, size_t) noexcept { std::abort(); }
+Range push_indices32(const uint32_t* data, size_t count) {
+  s_lastPushedIndices32.assign(data, data + count);
+  const Range range{s_indexStagingOffset, static_cast<uint32_t>(count * sizeof(uint32_t))};
+  s_indexStagingOffset += range.size;
+  return range;
+}
+namespace testing {
+void set_geometry_buffer_capacity_bytes(uint64_t bytes) noexcept { s_geometryCapacity = bytes; }
+const std::vector<std::pair<uint32_t, uint32_t>>& geometry_uploads() noexcept { return s_geometryUploads; }
+const std::vector<uint8_t>& last_geometry_upload_bytes() noexcept { return s_lastGeometryUploadBytes; }
+const std::vector<uint32_t>& last_pushed_indices32() noexcept { return s_lastPushedIndices32; }
+void reset_geometry_records() noexcept {
+  s_geometryUploads.clear();
+  s_lastGeometryUploadBytes.clear();
+  s_lastPushedIndices32.clear();
+  s_indexStagingOffset = 0;
+}
+void set_vertex_staging_room(size_t bytes) noexcept { s_vertexStagingRoom = bytes; }
+void set_index_staging_room(size_t bytes) noexcept { s_indexStagingRoom = bytes; }
+} // namespace testing
 std::pair<ByteBuffer, Range> map_uniform(size_t length) {
   s_uniformAllocations.emplace_back(length, 0);
   auto& uniformBytes = s_uniformAllocations.back();
@@ -309,6 +363,25 @@ std::pair<ByteBuffer, Range> map_uniform(size_t length) {
 }
 std::pair<ByteBuffer, Range> copy_uniform(Range source) { return map_uniform(source.size); }
 uint32_t align_uniform(uint32_t value) { return (value + 255u) & ~255u; }
+uint64_t staging_uniform_bytes(uint64_t value) { return staging_padded(value, 256); }
+uint64_t staging_storage_bytes(uint64_t value) { return staging_padded(value, 256); }
+bool staging_has_space(const StagingSizes&) {
+  if (!s_stagingAdmissionsBeforeRefusal) return true;
+  if (*s_stagingAdmissionsBeforeRefusal > 0) {
+    --*s_stagingAdmissionsBeforeRefusal;
+    return true;
+  }
+  // Refuse once, as a full batch would; the split that follows makes room again.
+  s_stagingAdmissionsBeforeRefusal.reset();
+  s_stagingRefused = true;
+  return false;
+}
+void split_staging_batch() {
+  if (!s_stagingRefused) throw StagingCapacityError("Unexpected split in FIFO unit test");
+  s_stagingRefused = false;
+  ++s_stagingSplitCount;
+}
+uint64_t staging_split_count() noexcept { return s_stagingSplitCount; }
 
 Vec2<uint32_t> get_render_target_size() noexcept { return s_renderTargetSize; }
 Vec2<uint32_t> get_frame_buffer_size() noexcept { return s_renderTargetSize; }
@@ -329,6 +402,7 @@ void reset_vertex_push_record() noexcept {
   s_lastGxDraw.reset();
   s_trackDrawCommands = false;
   g_mergedDrawCallCount = 0;
+  g_mergeBreaks = {};
 }
 const std::vector<uint8_t>& last_pushed_vertices() noexcept { return s_lastPushedVertices; }
 const std::vector<uint16_t>& last_pushed_indices() noexcept { return s_lastPushedIndices; }
@@ -342,7 +416,18 @@ void use_draw_command_tracking(bool enabled) noexcept {
   s_trackDrawCommands = enabled;
   s_lastGxDraw.reset();
 }
-void use_real_vertex_format_helpers(bool enabled) noexcept { s_useRealVertexFormatHelpers = enabled; }
+void use_real_vertex_format_helpers(bool enabled) noexcept {
+  s_useRealVertexFormatHelpers = enabled;
+}
+void refuse_staging_admission_after(uint32_t admissions) noexcept {
+  s_stagingAdmissionsBeforeRefusal = admissions;
+  s_stagingRefused = false;
+}
+void reset_staging_capacity() noexcept {
+  s_stagingAdmissionsBeforeRefusal.reset();
+  s_stagingRefused = false;
+  s_stagingSplitCount = 0;
+}
 } // namespace aurora::gfx::testing
 
 // --- Pipeline/draw command stubs ---
@@ -459,6 +544,13 @@ void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool cl
 // The recorded resolve is the display copy's; the flag only steers render-pass
 // bookkeeping that lives in common.cpp, which this target does not compile.
 void mark_last_resolve_as_display_copy() noexcept {}
+namespace stereo_multiview {
+void set_supported(bool) noexcept {}
+bool supported() noexcept { return false; }
+void set_requested(bool) noexcept {}
+bool requested() noexcept { return true; }
+bool usable(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) noexcept { return false; }
+} // namespace stereo_multiview
 void set_stereo_stop_at_display_copy(bool value) noexcept {}
 bool get_stereo_stop_at_display_copy() noexcept { return true; }
 void set_stereo_skip_copy_clears(bool value) noexcept {}
@@ -531,6 +623,7 @@ std::optional<TextureHandle> find_replacement(const GXTexObj_&) noexcept { retur
 namespace aurora::window {
 AuroraWindowSize get_window_size() { return {640, 480, 640, 480, 640, 480, 1.0f}; }
 void set_frame_buffer_aspect_fit(bool) {}
+void set_force_aspect_16_9(bool) {}
 } // namespace aurora::window
 
 // --- WebGPU C API stubs (prevent linker errors from wgpu:: destructors) ---

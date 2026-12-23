@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -114,6 +115,18 @@ TEST_F(CockpitGeometry, TrackedHandDrawsAGloveAtItsGrip) {
     EXPECT_LT(std::abs(vertex.position[1] + 0.3f), 0.15f);
     EXPECT_LT(std::abs(vertex.position[2] + 0.4f), 0.15f);
   }
+}
+
+// The Vision Pro shows the wearer's own hands: a hidden hand keeps its pose for
+// the held item but adds nothing to the overlay.
+TEST_F(CockpitGeometry, HiddenHandDrawsNothing) {
+  AuroraCockpit cockpit{};
+  cockpit.nativeWheel = true;
+  cockpit.hands[1].tracked = true;
+  cockpit.hands[1].hidden = true;
+  cockpit.hands[1].squeeze = 1.0f;
+  set_identity(cockpit.hands[1].seatFromGrip, {0.2f, -0.3f, -0.4f});
+  EXPECT_TRUE(aurora::gfx::cockpit::geometry(cockpit).empty());
 }
 
 // The grip space OpenXR defines: -Z up the curled fingers' tube towards the
@@ -400,6 +413,350 @@ TEST_F(CockpitGeometry, NonFiniteJointsFallBackToTheGrip) {
   for (size_t i = 0; i < broken.size(); ++i)
     for (int axis = 0; axis < 3; ++axis)
       EXPECT_EQ(broken[i].position[axis], grip[i].position[axis]);
+}
+
+// The character body draws the hand with the game's own model: the overlay
+// draws none there, whichever way it would have drawn it, but keeps the other
+// hand and the wheel.
+TEST_F(CockpitGeometry, CharacterHandDrawsNoHand) {
+  using namespace aurora::gfx::cockpit;
+  AuroraCockpit cockpit{};
+  cockpit.nativeWheel = true;
+  cockpit.hands[1].tracked = true;
+  cockpit.hands[1].squeeze = 1.0f;
+  set_identity(cockpit.hands[1].seatFromGrip, {0.2f, -0.3f, -0.4f});
+  ASSERT_FALSE(geometry(cockpit).empty()) << "a tracked hand draws its glove";
+  cockpit.hands[1].characterHand = true;
+  EXPECT_TRUE(geometry(cockpit).empty()) << "no glove where the character's hand is";
+
+  // Nor the runtime mesh, from the grip or from tracked joints, nor the joint skeleton.
+  const auto mesh = jointed_mesh();
+  set_tracked_joints(cockpit.hands[1], *mesh, rigid_motion());
+  EXPECT_TRUE(geometry(cockpit).empty()) << "no joint skeleton";
+  {
+    std::lock_guard lock(meshMutex);
+    meshes[1] = mesh;
+  }
+  EXPECT_TRUE(geometry(cockpit).empty()) << "no tracked runtime mesh";
+  cockpit.hands[1].jointsValid = false;
+  EXPECT_TRUE(geometry(cockpit).empty()) << "no runtime mesh at the grip";
+  cockpit.hands[1].characterHand = false;
+  EXPECT_EQ(geometry(cockpit).size(), mesh->vertices.size()) << "the same hand drawn by the overlay";
+
+  // The other hand is still the overlay's.
+  cockpit.hands[1].characterHand = true;
+  cockpit.hands[0].tracked = true;
+  set_identity(cockpit.hands[0].seatFromGrip, {-0.2f, -0.3f, -0.4f});
+  const auto left = geometry(cockpit);
+  ASSERT_FALSE(left.empty());
+  for (const auto& vertex : left) {
+    EXPECT_LT(vertex.position[0], 0.0f) << "only the left glove";
+  }
+}
+
+TEST_F(CockpitGeometry, CharacterHandsKeepTheSyntheticWheel) {
+  AuroraCockpit wheel{};
+  const auto expected = aurora::gfx::cockpit::geometry(wheel);
+  ASSERT_FALSE(expected.empty());
+  AuroraCockpit cockpit{};
+  for (int side = 0; side < 2; ++side) {
+    cockpit.hands[side].tracked = true;
+    cockpit.hands[side].held = true;
+    cockpit.hands[side].characterHand = true;
+    set_identity(cockpit.hands[side].seatFromGrip, {side == 0 ? -0.18f : 0.18f, -0.3f, -0.42f});
+  }
+  const auto vertices = aurora::gfx::cockpit::geometry(cockpit);
+  ASSERT_EQ(vertices.size(), expected.size()) << "the wheel and nothing else";
+  for (size_t i = 0; i < vertices.size(); ++i)
+    for (int axis = 0; axis < 3; ++axis)
+      EXPECT_EQ(vertices[i].position[axis], expected[i].position[axis]);
+}
+
+// A hand the character draws gets no glove from the overlay, which still runs
+// for it, so what the hand carries is drawn on it (cockpit_item::render).
+TEST_F(CockpitGeometry, CharacterHandGetsNoGloveButStillCarries) {
+  using namespace aurora::gfx;
+  AuroraCockpit cockpit{};
+  cockpit.nativeWheel = true;
+  cockpit.hands[0].tracked = true;
+  set_identity(cockpit.hands[0].seatFromGrip, {-0.2f, -0.3f, -0.4f});
+  const auto build = [&] {
+    std::vector<cockpit::Vertex> vertices;
+    cockpit::build_geometry(cockpit, vertices);
+    return vertices.size();
+  };
+  EXPECT_GT(build(), 0u) << "the overlay's glove";
+  cockpit.hands[0].characterHand = true;
+  EXPECT_EQ(build(), 0u) << "no glove on the character's hand";
+  EXPECT_TRUE(cockpit::carries_hand(cockpit)) << "the overlay still draws for the item's hand";
+  cockpit.hands[0].tracked = false;
+  EXPECT_FALSE(cockpit::carries_hand(cockpit));
+}
+
+// The held item grows into the hand over kItemAnimationSeconds and shrinks away
+// when it goes; one turned round midway carries on from the size it had reached.
+TEST(CockpitItemAnimation, GrowsInAndShrinksAway) {
+  using namespace aurora::gfx::cockpit_item;
+  using Clock = ItemAnimation::Clock;
+  ItemAnimation state;
+  const auto step = [&](const AuroraCockpitItem& current, double seconds, bool hasModel = true) {
+    const auto at = Clock::time_point{} +
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1000.0 + seconds));
+    return step_item_animation(state, current, hasModel, at);
+  };
+  AuroraCockpitItem item{};
+  item.valid = true;
+  item.id = 16;
+  item.count = 3;
+  item.hand = 1;
+  item.raceGeneration = 7;
+  const AuroraCockpitItem none{};
+
+  // Times as fractions of the animation, stepped well inside the 250 ms after
+  // which a gap in drawing counts as first person having been off.
+  const double d = kItemAnimationSeconds;
+  auto shown = step(item, 0.0);
+  ASSERT_TRUE(shown.draw);
+  EXPECT_EQ(shown.id, 16);
+  EXPECT_EQ(shown.hand, 1);
+  EXPECT_EQ(shown.copies, 3u) << "a triple shows three";
+  for (uint32_t copy = 0; copy < 3; ++copy) EXPECT_NEAR(shown.scale[copy], 0.0f, 1e-4f) << "it starts from nothing";
+  step(item, 0.2 * d);
+  EXPECT_NEAR(step(item, 0.5 * d).scale[0], 0.5f, 1e-3f) << "halfway at half the time";
+  step(item, 0.8 * d);
+  EXPECT_NEAR(step(item, d).scale[0], 1.0f, 1e-4f) << "full size when the time is up";
+  EXPECT_NEAR(step(item, 1.2 * d).scale[0], 1.0f, 1e-4f);
+
+  // Used: the same item keeps being drawn on the same hand, shrinking.
+  const double used = 1.4 * d;
+  shown = step(none, used);
+  ASSERT_TRUE(shown.draw);
+  EXPECT_EQ(shown.id, 16);
+  EXPECT_EQ(shown.hand, 1);
+  EXPECT_EQ(shown.copies, 3u) << "all three shrink";
+  EXPECT_NEAR(shown.scale[2], 1.0f, 1e-4f) << "the shrink starts from full size";
+  step(none, used + 0.2 * d);
+  EXPECT_NEAR(step(none, used + 0.5 * d).scale[2], 0.5f, 1e-3f);
+  step(none, used + 0.8 * d);
+  EXPECT_FALSE(step(none, used + 1.1 * d).draw) << "gone once the time is up";
+
+  // Gone at 40% of its growth: it shrinks from the size it had reached, and
+  // back again it grows from where the shrink left it.
+  item.id = 5;
+  step(item, 2.0);
+  step(item, 2.0 + 0.2 * d);
+  const float reached = step(item, 2.0 + 0.4 * d).scale[0];
+  EXPECT_NEAR(reached, item_ease(0.4f), 1e-3f);
+  EXPECT_NEAR(step(none, 2.0 + 0.4 * d).scale[0], reached, 1e-3f) << "no jump when it starts to shrink";
+  const float shrunk = step(none, 2.0 + 0.6 * d).scale[0];
+  EXPECT_LT(shrunk, reached);
+  EXPECT_NEAR(step(item, 2.0 + 0.6 * d).scale[0], shrunk, 1e-3f) << "no jump when it grows again";
+
+  // Not drawn for over a second (the game's camera) while the item went: it is
+  // not shrunk late when first person comes back.
+  step(item, 3.0);
+  EXPECT_FALSE(step(none, 4.5).draw);
+
+  // A new race's item grows in again even when it is the same item.
+  for (double t = 6.0; t <= 6.0 + 1.2 * d; t += 0.2 * d) step(item, t);
+  EXPECT_NEAR(step(item, 6.0 + 1.5 * d).scale[0], 1.0f, 1e-4f);
+  item.raceGeneration = 8;
+  EXPECT_NEAR(step(item, 6.0 + 1.6 * d).scale[0], 0.0f, 1e-4f);
+
+  ItemAnimation fresh;
+  EXPECT_FALSE(step_item_animation(fresh, item, false, Clock::now()).draw) << "an item without a model draws nothing";
+}
+
+// A triple shows its items as copies half the item's size, three in a
+// triangle; one used shrinks away where it stands while the others close up.
+TEST(CockpitItemAnimation, TripleCopiesCloseUpAsTheyAreUsed) {
+  using namespace aurora::gfx::cockpit_item;
+  using Clock = ItemAnimation::Clock;
+  ItemAnimation state;
+  const auto step = [&](const AuroraCockpitItem& current, double seconds) {
+    const auto at = Clock::time_point{} +
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1000.0 + seconds));
+    return step_item_animation(state, current, true, at);
+  };
+  const auto expect_at = [](const ItemDraw& shown, uint32_t copy, std::array<float, 3> where, const char* what) {
+    for (int axis = 0; axis < 3; ++axis) EXPECT_NEAR(shown.position[copy][axis], where[axis], 1e-3f) << what;
+  };
+  const double d = kItemAnimationSeconds;
+  AuroraCockpitItem item{};
+  item.valid = true;
+  item.id = 16;
+  item.count = 3;
+  for (double t = 0.0; t <= 1.2 * d; t += 0.2 * d) step(item, t);
+  auto shown = step(item, 1.4 * d);
+  ASSERT_EQ(shown.copies, 3u);
+  EXPECT_FLOAT_EQ(shown.share, kTripleCopyShare);
+  expect_at(shown, 0, {-0.5f, 0.12f, -0.3f}, "back left");
+  expect_at(shown, 1, {0.5f, 0.12f, -0.3f}, "back right");
+  expect_at(shown, 2, {0.0f, 0.0f, 0.3f}, "in front, nearest the player");
+  for (uint32_t copy = 0; copy < 3; ++copy) EXPECT_NEAR(shown.scale[copy], 1.0f, 1e-4f);
+
+  // One used: the front one shrinks where it is, the back two come forward
+  // and down to stand side by side.
+  item.count = 2;
+  const double used = 1.6 * d;
+  shown = step(item, used);
+  ASSERT_EQ(shown.copies, 3u);
+  expect_at(shown, 0, {-0.5f, 0.12f, -0.3f}, "no jump when it sets off");
+  EXPECT_NEAR(shown.scale[2], 1.0f, 1e-4f);
+  step(item, used + 0.2 * d);
+  shown = step(item, used + 0.5 * d);
+  ASSERT_EQ(shown.copies, 3u);
+  expect_at(shown, 0, {-0.5f, 0.06f, -0.15f}, "halfway at half the time");
+  expect_at(shown, 2, {0.0f, 0.0f, 0.3f}, "the used one stays put");
+  EXPECT_NEAR(shown.scale[2], 0.5f, 1e-3f);
+  EXPECT_NEAR(shown.scale[0], 1.0f, 1e-4f) << "the others keep their size";
+  step(item, used + 0.8 * d);
+  shown = step(item, used + 1.1 * d);
+  ASSERT_EQ(shown.copies, 2u);
+  expect_at(shown, 0, {-0.5f, 0.0f, 0.0f}, "two side by side");
+  expect_at(shown, 1, {0.5f, 0.0f, 0.0f}, "two side by side");
+
+  // Another: the right one goes, the left one comes to the middle.
+  item.count = 1;
+  const double again = used + 1.3 * d;
+  step(item, again);
+  step(item, again + 0.5 * d);
+  shown = step(item, again + 1.1 * d);
+  ASSERT_EQ(shown.copies, 1u);
+  expect_at(shown, 0, {0.0f, 0.0f, 0.0f}, "the last one in the middle");
+  EXPECT_FLOAT_EQ(shown.share, kTripleCopyShare) << "still one of the three, not a whole item";
+
+  // A single item is the whole size, in the middle.
+  AuroraCockpitItem single{};
+  single.valid = true;
+  single.id = 4;
+  single.count = 1;
+  ItemAnimation fresh;
+  shown = step_item_animation(fresh, single, true, Clock::now());
+  ASSERT_EQ(shown.copies, 1u);
+  EXPECT_FLOAT_EQ(shown.share, 1.0f);
+  expect_at(shown, 0, {0.0f, 0.0f, 0.0f}, "a single item");
+
+  // Not drawn for a while (the game's camera) while one was used: when first
+  // person comes back, the used one is gone and the others already moved.
+  item.count = 3;
+  item.raceGeneration = 2;
+  for (double t = 10.0; t <= 10.0 + 1.2 * d; t += 0.2 * d) step(item, t);
+  item.count = 2;
+  shown = step(item, 12.0);
+  ASSERT_EQ(shown.copies, 2u);
+  expect_at(shown, 0, {-0.5f, 0.0f, 0.0f}, "no late glide");
+  expect_at(shown, 1, {0.5f, 0.0f, 0.0f}, "no late glide");
+  EXPECT_NEAR(shown.scale[1], 1.0f, 1e-4f);
+}
+
+// Each use of the golden mushroom squeezes it to three quarters and back; a
+// use before that is done (the button mashed) snaps it back to full size and
+// starts again.
+TEST(CockpitItemAnimation, GoldenMushroomSqueezesOnEachUse) {
+  using namespace aurora::gfx::cockpit_item;
+  using Clock = ItemAnimation::Clock;
+  ItemAnimation state;
+  const auto step = [&](const AuroraCockpitItem& current, double seconds) {
+    const auto at = Clock::time_point{} +
+                    std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1000.0 + seconds));
+    return step_item_animation(state, current, true, at).scale[0];
+  };
+  const double d = kItemAnimationSeconds;
+  AuroraCockpitItem golden{};
+  golden.valid = true;
+  golden.id = 10;
+  golden.count = 1;
+  for (double t = 0.0; t <= 1.2 * d; t += 0.2 * d) step(golden, t);
+  EXPECT_NEAR(step(golden, 1.4 * d), 1.0f, 1e-4f) << "grown, not used yet";
+
+  golden.useMark = 438; // the first use
+  const double use = 1.6 * d;
+  EXPECT_NEAR(step(golden, use), 1.0f, 1e-4f) << "the squeeze starts from full size";
+  step(golden, use + 0.2 * d);
+  EXPECT_NEAR(step(golden, use + 0.5 * d), 0.875f, 1e-3f) << "halfway down at half the time";
+  step(golden, use + 0.8 * d);
+  EXPECT_NEAR(step(golden, use + d), kUsePulseScale, 1e-4f) << "three quarters";
+  step(golden, use + 1.2 * d);
+  EXPECT_NEAR(step(golden, use + 1.5 * d), 0.875f, 1e-3f) << "on its way back";
+  step(golden, use + 1.8 * d);
+  EXPECT_NEAR(step(golden, use + 2.1 * d), 1.0f, 1e-4f) << "full size again";
+
+  golden.useMark = 401;
+  const double mash = use + 2.4 * d;
+  step(golden, mash);
+  step(golden, mash + 0.2 * d);
+  EXPECT_NEAR(step(golden, mash + 0.5 * d), 0.875f, 1e-3f);
+  EXPECT_NEAR(step(golden, mash + 0.5 * d), 0.875f, 1e-3f) << "the same use seen again goes on";
+  golden.useMark = 390;
+  EXPECT_NEAR(step(golden, mash + 0.6 * d), 1.0f, 1e-4f) << "mashed: snapped back to full size";
+  step(golden, mash + 0.8 * d);
+  EXPECT_NEAR(step(golden, mash + 1.1 * d), 0.875f, 1e-3f) << "and squeezing again";
+
+  // A use while first person was off (the game's camera) is not shown late.
+  for (double t = mash + 1.2 * d; t <= mash + 3.0 * d; t += 0.2 * d) step(golden, t);
+  golden.useMark = 300;
+  EXPECT_NEAR(step(golden, mash + 3.0 * d + 1.0), 1.0f, 1e-4f) << "no late squeeze";
+  EXPECT_NEAR(step(golden, mash + 3.5 * d + 1.0), 1.0f, 1e-4f);
+
+  // A golden mushroom first seen already used grows in without a squeeze.
+  state = {};
+  golden.useMark = 250;
+  for (double t = 20.0; t <= 20.0 + d; t += 0.2 * d) step(golden, t);
+  EXPECT_NEAR(step(golden, 20.0 + 1.2 * d), 1.0f, 1e-4f) << "no squeeze for a use not seen";
+}
+
+// Where the renderer puts each copy: the triple's three at half the item size,
+// spread by their own size around the item's origin above the palm.
+TEST(CockpitItemPlacement, TripleCopiesStandAroundTheItemsOrigin) {
+  using namespace aurora::gfx::cockpit_item;
+  using Clock = ItemAnimation::Clock;
+  auto archive = std::make_shared<data::Archive>();
+  for (uint8_t id : {uint8_t{4}, uint8_t{16}}) {
+    auto& model = archive->models[data::model_index(id)];
+    model.parts.emplace_back();
+    model.minimum = {-1.0f, 0.0f, -1.0f};
+    model.maximum = {1.0f, 1.0f, 1.0f};
+  }
+  archive->loaded = 1;
+  const auto previousArchive = gpuArchive;
+  const auto previousAnimation = itemAnimation;
+  gpuArchive = archive;
+  aurora::gfx::StereoReplayFrame frame{};
+  frame.cockpit.itemSize = 0.28f;
+  frame.cockpit.hands[1].tracked = true;
+  set_identity(frame.cockpit.hands[1].seatFromGrip, {0.2f, -0.3f, -0.4f});
+  frame.cockpitItem.valid = true;
+  frame.cockpitItem.id = 16;
+  frame.cockpitItem.count = 3;
+  frame.cockpitItem.hand = 1;
+  // Grown long ago.
+  itemAnimation = {};
+  step_item_animation(itemAnimation, frame.cockpitItem, true, Clock::now() - std::chrono::seconds(1));
+  const auto triple = place_item(frame);
+  frame.cockpitItem.id = 4;
+  frame.cockpitItem.count = 1;
+  itemAnimation = {};
+  step_item_animation(itemAnimation, frame.cockpitItem, true, Clock::now() - std::chrono::seconds(1));
+  const auto single = place_item(frame);
+  gpuArchive = previousArchive;
+  itemAnimation = previousAnimation;
+
+  // The item frame faces the player (+Z towards them) with its origin 5 cm
+  // above the palm; each copy is 14 cm across, a 2-unit model at 0.07.
+  ASSERT_EQ(triple.copies, 3u);
+  const float origin[3]{0.2f, -0.25f, -0.4f};
+  const float expected[3][3]{{-0.07f, 0.0168f, -0.042f}, {0.07f, 0.0168f, -0.042f}, {0.0f, 0.0f, 0.042f}};
+  for (uint32_t copy = 0; copy < 3; ++copy) {
+    EXPECT_NEAR(triple.modelScale[copy], 0.07f, 1e-5f);
+    EXPECT_NEAR(triple.seatFromModel[copy][0], 0.07f, 1e-5f);
+    for (int axis = 0; axis < 3; ++axis)
+      EXPECT_NEAR(triple.seatFromModel[copy][axis * 4 + 3], origin[axis] + expected[copy][axis], 1e-5f)
+          << "copy " << copy << " axis " << axis;
+  }
+  ASSERT_EQ(single.copies, 1u);
+  EXPECT_NEAR(single.modelScale[0], 0.14f, 1e-5f) << "a single item is the whole 28 cm";
+  for (int axis = 0; axis < 3; ++axis) EXPECT_NEAR(single.seatFromModel[0][axis * 4 + 3], origin[axis], 1e-5f);
 }
 
 } // namespace

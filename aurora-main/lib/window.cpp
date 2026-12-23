@@ -26,6 +26,9 @@
 #if defined(_WIN32)
 #include <windows.h>
 #endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 
 #if defined(SDL_PLATFORM_ANDROID)
 #include <jni.h>
@@ -46,6 +49,7 @@ SDL_Window* g_window;
 SDL_Renderer* g_renderer;
 float g_frameBufferScale = 0.f;
 bool g_frameBufferAspectFit = true;
+std::atomic_bool g_forceAspect169{false};
 bool g_presentSurfaceFill = false;
 int g_presentAspectWidth = 0;
 int g_presentAspectHeight = 0;
@@ -54,6 +58,7 @@ std::vector<AuroraEvent> g_events;
 std::atomic_bool g_backgrounded = false;
 std::atomic_bool g_nativeResizePending = false;
 std::atomic<AuroraDisplayMode> g_displayMode{AURORA_DISPLAY_MODE_WINDOWED};
+std::atomic_uint64_t g_refreshPeriodNanos = 0;
 #if defined(SDL_PLATFORM_ANDROID)
 // SDL's own activity mutex (Android_LockActivityMutex) is internal and not
 // exported from libSDL3.so, so SurfaceLock owns an equivalent one. Recursive
@@ -175,6 +180,21 @@ Vec2<int> scale_frame_buffer_to_aspect(int w, int h, float scale, float aspect) 
   return {static_cast<int>(size.width), static_cast<int>(size.height)};
 }
 
+// Refreshed at window creation and on SDL's display events, on the thread that pumps them; the
+// render thread's resize path never queries SDL displays.
+void update_refresh_period() noexcept {
+  const SDL_DisplayID display = g_window != nullptr ? SDL_GetDisplayForWindow(g_window) : 0;
+  const SDL_DisplayMode* mode = display != 0 ? SDL_GetCurrentDisplayMode(display) : nullptr;
+  uint64_t period = 0;
+  if (mode != nullptr && mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0) {
+    period = static_cast<uint64_t>(mode->refresh_rate_denominator) * 1'000'000'000ull /
+             static_cast<uint64_t>(mode->refresh_rate_numerator);
+  } else if (mode != nullptr && mode->refresh_rate > 0.f) {
+    period = static_cast<uint64_t>(1e9 / mode->refresh_rate);
+  }
+  g_refreshPeriodNanos.store(period, std::memory_order_relaxed);
+}
+
 void resize_swapchain() noexcept {
 #if defined(SDL_PLATFORM_ANDROID)
   SurfaceLock surfaceLock;
@@ -267,6 +287,10 @@ void process_event(SDL_Event& event) {
       set_display_mode(get_fullscreen() ? AURORA_DISPLAY_MODE_WINDOWED : AURORA_DISPLAY_MODE_BORDERLESS);
       g_nativeResizePending.store(true, std::memory_order_release);
     }
+    break;
+  case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+  case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    update_refresh_period();
     break;
   case SDL_EVENT_WINDOW_MOVED: {
     g_events.push_back(AuroraEvent{
@@ -369,13 +393,26 @@ const AuroraEvent* poll_events() {
 
 bool create_window(AuroraBackend backend) {
   SDL_WindowFlags flags = SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#if defined(__APPLE__) && TARGET_OS_VISION
+  // Apple Vision Pro: the window belongs to SDL's offscreen video driver
+  // (initialize() below). It is never shown, so it must not start hidden, or
+  // is_paused() would wait for a show that never comes; and it must not ask
+  // for a Metal view, which the offscreen driver cannot create. Dawn's surface
+  // gets a CAMetalLayer of its own (lib/dawn/MetalBinding.mm).
+  const bool visionos_offscreen = true;
+#else
+  const bool visionos_offscreen = false;
 #if TARGET_OS_IOS || TARGET_OS_TV
   flags |= SDL_WINDOW_FULLSCREEN;
+  if (g_config.startHidden) {
+    flags |= SDL_WINDOW_HIDDEN;
+  }
 #else
   flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE;
   if (g_config.startFullscreen) {
     flags |= SDL_WINDOW_FULLSCREEN;
   }
+#endif
 #endif
   switch (backend) {
 #ifdef AURORA_ENABLE_GX
@@ -386,7 +423,9 @@ bool create_window(AuroraBackend backend) {
 #endif
 #ifdef DAWN_ENABLE_BACKEND_METAL
   case BACKEND_METAL:
-    flags |= SDL_WINDOW_METAL;
+    if (!visionos_offscreen) {
+      flags |= SDL_WINDOW_METAL;
+    }
     break;
 #endif
 #ifdef DAWN_ENABLE_BACKEND_OPENGL
@@ -434,6 +473,7 @@ bool create_window(AuroraBackend backend) {
     return false;
   }
   SDL_SetWindowMinimumSize(g_window, 640, 480);
+  update_refresh_period();
   g_displayMode.store(g_config.startFullscreen ? AURORA_DISPLAY_MODE_BORDERLESS : AURORA_DISPLAY_MODE_WINDOWED,
                       std::memory_order_release);
 #if defined(_WIN32)
@@ -485,6 +525,15 @@ bool initialize() {
   /* We don't want to initialize anything input related here, otherwise the add events will get lost to the void */
   TRY(SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"), "Error setting {}: {}", SDL_HINT_ORIENTATIONS,
       SDL_GetError());
+#if defined(__APPLE__) && TARGET_OS_VISION
+  // Apple Vision Pro: the app is a SwiftUI ImmersiveSpace and the headset is
+  // driven by CompositorServices, so SDL never owns a UIKit window or the main
+  // thread. Its offscreen driver keeps every video call free of UIKit, which
+  // is what lets the whole runtime run on a thread of its own; joysticks
+  // (GameController) and audio (CoreAudio) are unaffected by the choice.
+  TRY(SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen"), "Error setting {}: {}", SDL_HINT_VIDEO_DRIVER,
+      SDL_GetError());
+#endif
   TRY(SDL_InitSubSystem(SDL_INIT_EVENTS | SDL_INIT_VIDEO), "Error initializing SDL: {}", SDL_GetError());
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -529,7 +578,20 @@ AuroraWindowSize get_window_size() {
   int fb_w = native_fb_w;
   int fb_h = native_fb_h;
   const auto [baseW, baseH] = vi::configured_fb_size();
-  if (g_frameBufferAspectFit && baseW > 0 && baseH > 0) {
+  if (g_forceAspect169.load(std::memory_order_acquire) && native_fb_w > 0 && native_fb_h > 0) {
+    if (g_frameBufferScale > 0.f && baseW > 0 && baseH > 0) {
+      const auto [scaledW, scaledH] =
+          scale_frame_buffer_to_aspect(static_cast<int>(baseW), static_cast<int>(baseH),
+                                       g_frameBufferScale, 16.f / 9.f);
+      fb_w = scaledW;
+      fb_h = scaledH;
+    } else {
+      fb_w = std::min(native_fb_w,
+                      std::max(1, static_cast<int>(std::lround(native_fb_h * (16.f / 9.f)))));
+      fb_h = std::min(native_fb_h,
+                      std::max(1, static_cast<int>(std::lround(native_fb_w * (9.f / 16.f)))));
+    }
+  } else if (g_frameBufferAspectFit && baseW > 0 && baseH > 0) {
     float renderScale = g_frameBufferScale > 0.f ? g_frameBufferScale : 1.f;
     if (g_frameBufferScale <= 0.f) {
       renderScale = std::min(static_cast<float>(native_fb_w) / static_cast<float>(baseW),
@@ -570,7 +632,8 @@ bool is_paused() noexcept {
   }
   const auto flags = SDL_GetWindowFlags(g_window);
   if ((flags & SDL_WINDOW_HIDDEN) != 0u) {
-    return true;
+    // A window kept hidden on purpose (startHidden) still renders.
+    return !g_config.startHidden;
   }
   // Wait until the window has received focus before respecting pauseOnFocusLost
   if (!g_gotFocus) {
@@ -730,6 +793,8 @@ void set_display_mode(AuroraDisplayMode mode) {
            SDL_GetError());
 }
 
+uint64_t refresh_period_nanos() noexcept { return g_refreshPeriodNanos.load(std::memory_order_relaxed); }
+
 AuroraDisplayMode get_display_mode() { return g_displayMode.load(std::memory_order_acquire); }
 
 void set_window_size(uint32_t width, uint32_t height) {
@@ -786,6 +851,14 @@ void set_frame_buffer_aspect_fit(bool fit) {
   request_frame_buffer_resize();
 }
 
+void set_force_aspect_16_9(bool force) {
+  if (g_forceAspect169.load(std::memory_order_relaxed) == force) {
+    return;
+  }
+  g_forceAspect169.store(force, std::memory_order_release);
+  request_frame_buffer_resize();
+}
+
 void set_present_surface_fill(bool fill) {
   g_presentSurfaceFill = fill;
 }
@@ -808,6 +881,10 @@ void unlock_present_aspect_ratio() {
 }
 
 bool get_present_aspect_ratio(float& aspect) noexcept {
+  if (g_forceAspect169.load(std::memory_order_acquire)) {
+    aspect = 16.f / 9.f;
+    return true;
+  }
   if (g_presentSurfaceFill && g_window != nullptr) {
     // Queried once per presentation snapshot; use the cached native client size
     // instead of re-entering SDL for a value the window procedure already knows.

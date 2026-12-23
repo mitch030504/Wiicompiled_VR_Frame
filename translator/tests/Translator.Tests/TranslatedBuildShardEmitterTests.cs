@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Translator.Core;
 using Translator.Core.Build;
 using Translator.Core.Mods;
 using Xunit;
@@ -9,6 +10,61 @@ namespace Translator.Tests;
 
 public sealed class TranslatedBuildShardEmitterTests
 {
+    [Fact]
+    public void NativeWrapperWinsOverAnOlderResolvedRetroProfile()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-native-wrapper-{Guid.NewGuid():N}");
+        var functions = Path.Combine(root, "functions");
+        var native = Path.Combine(root, "runtime", "src");
+        var output = Path.Combine(root, "out");
+        Directory.CreateDirectory(functions);
+        Directory.CreateDirectory(native);
+        try
+        {
+            const string source = """
+                #include "abi_bridge.h"
+                extern "C" void func_80001000(CpuContext*) {}
+                // RECOMP_REGISTRATION base 0x80001000 func_80001000 preserves=true fpr_mask=0x00000000
+                """;
+            Write(Path.Combine(functions, "func_80001000.cpp"), source);
+            var unchanged = source.Replace("80001000", "80002000");
+            Write(Path.Combine(functions, "func_80002000.cpp"), unchanged);
+            Write(Path.Combine(native, "wrapper.cpp"),
+                "REGISTER_NATIVE_FUNCTION_AS(0x80001000, NativeWrapper, \"VR wrapper\");\n");
+            var metadata = Path.Combine(root, "base_output.json");
+            BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadata,
+                BaseTranslationOutputMetadata.Create([
+                    Metadata("func_80001000.cpp", 0x80001000u, source),
+                    Metadata("func_80002000.cpp", 0x80002000u, unchanged)
+                ], TranslationQualityMetadata.Clean, "identity"));
+            // The resolved Retro Rewind profile predates the wrapper and still
+            // names the translated body as the winner at 0x80001000.
+            var resolved = Path.Combine(root, "resolved.json");
+            Write(resolved, """
+                {"Entries":[
+                  {"Address":2147487744,"Symbol":"func_80001000","Name":"func_80001000","Kind":"base","Priority":0,"DirectCallAvailable":true,"PreservesNonvolatileFprs":true,"NonvolatileFprWriteMask":0,"MustRemainDynamicallyDispatchable":false}
+                ]}
+                """);
+            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
+                metadata, functions, output, native, resolved,
+                BaseShardCount: 1, ModShardCount: 1, RegistrationShardCount: 1));
+            foreach (var directory in new[] { "base_dispatch", "retro_rewind_dispatch" })
+            {
+                var dispatch = Directory.GetFiles(Path.Combine(output, directory), "*.cpp")
+                    .Select(File.ReadAllText).Aggregate(string.Concat);
+                Assert.DoesNotContain("{0x80001000u, &func_80001000", dispatch);
+            }
+            // Retain the original body: the native extension calls it first.
+            var bodies = Directory.GetFiles(Path.Combine(output, "base_common"), "*.cpp")
+                .Select(File.ReadAllText).Aggregate(string.Concat);
+            Assert.Contains("void func_80001000", bodies);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public void RemainingWeightPartitionDoesNotCreateOversizedTailBin()
     {
@@ -93,14 +149,17 @@ public sealed class TranslatedBuildShardEmitterTests
             Write(resolvedPath, """
                 {"Entries":[
                   {"Address":2147487744,"Symbol":"func_80001000","Name":"func_80001000","Kind":"base","Priority":0,"DirectCallAvailable":true,"PreservesNonvolatileFprs":true,"NonvolatileFprWriteMask":0,"MustRemainDynamicallyDispatchable":false},
-                  {"Address":2147491840,"Symbol":"rr_80002000","Name":"rr_80002000","Kind":"rr","Priority":100,"DirectCallAvailable":true,"PreservesNonvolatileFprs":false,"NonvolatileFprWriteMask":16384,"MustRemainDynamicallyDispatchable":true}
+                  {"Address":2147491840,"Symbol":"rr_80002000","Name":"rr_80002000","Kind":"rr","Priority":100,"DirectCallAvailable":true,"PreservesNonvolatileFprs":false,"NonvolatileFprWriteMask":16384,"MustRemainDynamicallyDispatchable":true},
+                  {"Address":2147500032,"Symbol":"func_80004000","Name":"func_80004000","Kind":"base","Priority":0,"DirectCallAvailable":true,"PreservesNonvolatileFprs":true,"NonvolatileFprWriteMask":0,"MustRemainDynamicallyDispatchable":false}
                 ]}
                 """);
 
             var options = new TranslatedBuildShardOptions(
                 metadataPath, functions, output, native,
-                resolvedPath, mod, BaseShardCount: 2, ModShardCount: 1, RegistrationShardCount: 1);
+                resolvedPath, mod, BaseShardCount: 2, ModShardCount: 1, RegistrationShardCount: 1,
+                Region: GuestRegion.NtscJ);
             var first = TranslatedBuildShardEmitter.Emit(options);
+            Assert.Contains("set(MKW_TRANSLATED_GUEST_REGION 2)", File.ReadAllText(first.CMakeManifestPath));
             Assert.Equal(1, first.SharedBaseFunctionCount);
             Assert.Equal(1, first.ProfileSensitiveTargetCount);
             Assert.Equal(1, first.ProfileSensitiveCallerCount);
@@ -129,6 +188,9 @@ public sealed class TranslatedBuildShardEmitterTests
             var retroDispatchText = File.ReadAllText(retroDispatch);
             Assert.Contains("{0x80002000u, &rr_80002000, 0x00004000u, false}", retroDispatchText);
             Assert.DoesNotContain("{0x80002000u, &func_80002000", retroDispatchText);
+            // The resolved profile still lists the base body at 0x80004000, but
+            // the runtime's native registration replaces it in both products.
+            Assert.DoesNotContain("0x80004000u", retroDispatchText);
 
             // A function claimed by a native registration is excluded from the
             // translated graph entirely rather than emitted and then overridden.
@@ -357,6 +419,62 @@ public sealed class TranslatedBuildShardEmitterTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
+    }
+
+    [Fact]
+    public void LoadedNativeIndexEmitsTheSameGraphAsAScan()
+    {
+        var root = Path.Combine(Path.GetTempPath(), $"translator-native-index-shards-{Guid.NewGuid():N}");
+        var functions = Path.Combine(root, "functions");
+        var native = Path.Combine(root, "runtime", "src");
+        var output = Path.Combine(root, "out");
+        Directory.CreateDirectory(functions);
+        try
+        {
+            var sources = new Dictionary<uint, string>();
+            foreach (var address in new[] { 0x80001000u, 0x80003000u, 0x80004000u })
+            {
+                sources[address] = $$"""
+                    #include "abi_bridge.h"
+                    extern "C" void func_{{address:X8}}(CpuContext*) {}
+                    // RECOMP_REGISTRATION base 0x{{address:X8}} func_{{address:X8}} preserves=true fpr_mask=0x00000000
+                    """;
+                Write(Path.Combine(functions, $"func_{address:X8}.cpp"), sources[address]);
+            }
+            Write(Path.Combine(native, "hle", "override.cpp"),
+                "REGISTER_TRANSLATED_FUNCTION(0x80003000, RuntimeOverride_80003000);\n" +
+                "REGISTER_NATIVE_FUNCTION(0x80004000, NativeOverride_80004000);\n");
+            var metadataPath = Path.Combine(root, "base_output.json");
+            BaseTranslationOutputMetadataFile.WriteIfChangedAtomic(metadataPath,
+                BaseTranslationOutputMetadata.Create(
+                    sources.Select(item => Metadata($"func_{item.Key:X8}.cpp", item.Key, item.Value)).ToList(),
+                    TranslationQualityMetadata.Clean, "identity"));
+
+            var indexPath = Path.Combine(root, "runtime", RuntimeNativeIndexFile.DefaultFileName);
+            var scanned = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
+            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
+                metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
+                RegistrationShardCount: 1, NativeIndex: scanned));
+            var expected = Snapshot(output);
+            Assert.Contains(expected.Values, static text => text.Contains("RuntimeOverride_80003000"));
+
+            RuntimeNativeIndexFile.Write(indexPath, scanned, RuntimeNativeIndexFile.ComputeSourceDigest(native));
+            Directory.Delete(native, recursive: true);
+            Directory.Delete(output, recursive: true);
+            var loaded = RuntimeNativeIndexBuilder.Resolve(native, indexPath);
+            TranslatedBuildShardEmitter.Emit(new TranslatedBuildShardOptions(
+                metadataPath, functions, output, native, BaseShardCount: 2, ModShardCount: 1,
+                RegistrationShardCount: 1, NativeIndex: loaded));
+            Assert.Equal(expected, Snapshot(output));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+
+        static SortedDictionary<string, string> Snapshot(string directory) =>
+            new(Directory.GetFiles(directory, "*", SearchOption.AllDirectories)
+                .ToDictionary(path => Path.GetRelativePath(directory, path), File.ReadAllText), StringComparer.Ordinal);
     }
 
     private static BaseTranslationFunctionMetadata Metadata(string path, uint address, string content)

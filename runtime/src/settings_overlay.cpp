@@ -7,11 +7,14 @@
 #include "input_bindings.h"
 #include "game_graphics_options.h"
 #include "log_export.h"
+#include "motion_trick.h"
 #include "physical_wheel.h"
 #include "music_attenuation.h"
 #include "runtime_config.h"
 #include "runtime_log.h"
 #include "update_check.h"
+#include "runtime_product.h"
+#include "voice_chat.h"
 #include "vr/camera_toggle.h"
 #include "vr/mkw_vr_culling.h"
 #include "vr/mkw_vr_first_person.h"
@@ -45,6 +48,7 @@
 #include <cmath>
 #include <cstdint>
 #include <exception>
+#include <cstdio>
 #include <limits>
 #include <iostream>
 #include <mutex>
@@ -102,6 +106,19 @@ float Scaled(float pixels) {
 
 bool g_topBarVisible = false;
 bool g_exitPromptOpen = false;
+// The ImGui context a prompt was asked for from: the desktop's, or the headset
+// panel's. A modal shows in that context only, so one asked for from the panel
+// is not drawn on the game's screen behind it, where the controllers can't reach it.
+ImGuiContext* g_exitPromptContext = nullptr;
+
+void OpenExitPrompt() {
+    g_exitPromptOpen = true;
+    g_exitPromptContext = ImGui::GetCurrentContext();
+}
+
+bool PromptBelongsHere(bool open, const ImGuiContext* owner) {
+    return !open || owner == nullptr || owner == ImGui::GetCurrentContext();
+}
 bool g_rumbleEnabled = RuntimeConfigFile::RumbleEnabled(true);
 int g_controllerPort = 0;
 float g_resolutionScale = RuntimeConfigFile::ResolutionMultiplier(1.0f);
@@ -136,6 +153,7 @@ int g_displayMode = [] {
     return static_cast<int>(AURORA_DISPLAY_MODE_WINDOWED);
 }();
 bool g_skipUnreadyPipelines = RuntimeConfigFile::SkipUnreadyPipelines(true);
+bool g_vsync = RuntimeConfigFile::Vsync();
 bool g_disableCopyFilter = RuntimeConfigFile::DisableCopyFilter(true);
 bool g_showFps = RuntimeConfigFile::ShowFps();
 // The same default the VR path itself takes (kVrEnabledDefault), so the F10 switch
@@ -147,11 +165,18 @@ bool g_vrHudVirtualScreen = RuntimeConfigFile::VrHudVirtualScreen(true);
 int g_vrRaceView = static_cast<int>(RuntimeConfigFile::GetVrRaceView());
 bool g_vrFlatScreen = g_vrRaceView == static_cast<int>(RuntimeConfigFile::VrRaceView::FlatScreen);
 constexpr std::array<const char*, 3> kVrRaceViewLabels{"Immersive", "Immersive window", "Flat screen"};
-#if defined(MKW_VR_STANDALONE)
-#if defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)
+// Race intro: index 1 is [vr] flat_race_intro.
+int g_vrRaceIntroView = RuntimeConfigFile::VrFlatRaceIntro() ? 1 : 0;
+constexpr std::array<const char*, 2> kVrRaceIntroLabels{"Immersive", "Flat screen"};
+#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+// Headsets that show the room: the Quest through XR_FB_passthrough, the Vision Pro through a
+// mixed-immersion space (the provider blends the layers over the surroundings).
 bool g_vrPassthrough = RuntimeConfigFile::VrPassthrough();
 #endif
+#if defined(MKW_VR_STANDALONE) || defined(MKW_PLATFORM_VISIONOS)
 bool g_vrHandTracking = RuntimeConfigFile::VrHandTracking();
+#endif
+#if defined(MKW_VR_STANDALONE)
 // Menu labels for the foveation levels, index-matched to RuntimeConfigFile::kVrFoveationLevels and to
 // aurora_set_stereo_foveation.
 constexpr std::array<const char*, 4> kVrFoveationLabels{"Off", "Low", "Medium", "High"};
@@ -161,7 +186,25 @@ bool g_vrEyeTrackedFoveation = RuntimeConfigFile::VrEyeTrackedFoveation();
 #endif
 bool g_vrRepeatFrames = RuntimeConfigFile::VrRepeatFrames();
 bool g_vrAdaptiveResolution = RuntimeConfigFile::VrAdaptiveResolution();
-bool g_vrFirstPerson = RuntimeConfigFile::VrFirstPerson(false);
+// [vr] first_person: the camera each race starts on once its intro is over. The
+// camera of the race in progress is mkw_vr_first_person.cpp's and never saved.
+bool g_vrFirstPerson = RuntimeConfigFile::VrFirstPerson();
+// Menu labels for the race cameras, index-matched to mkw::vr::CameraMode.
+constexpr std::array<const char*, 2> kVrCameraModeLabels{"Game camera", "First person"};
+static_assert(static_cast<int>(mkw::vr::CameraMode::Game) == 0);
+static_assert(static_cast<int>(mkw::vr::CameraMode::FirstPerson) == 1);
+// [vr] bullet_bill_camera spellings and menu labels, index-matched; an
+// unrecognised value reads as the default, "inside", as in the runtime.
+constexpr std::array<const char*, 2> kVrBulletBillCameraNames{"inside", "game"};
+constexpr std::array<const char*, 2> kVrBulletBillCameraLabels{"Ride inside", "Game camera"};
+int VrBulletBillCameraIndex(std::string_view value) {
+    return value == kVrBulletBillCameraNames[1] ? 1 : 0;
+}
+int g_vrBulletBillCamera = VrBulletBillCameraIndex(RuntimeConfigFile::VrBulletBillCamera());
+bool g_vrBodyIk = RuntimeConfigFile::VrBodyIk();
+bool g_vrBodyIkHandsOnly = RuntimeConfigFile::VrBodyIkHandsOnly();
+bool g_vrRealArms = RuntimeConfigFile::VrRealArms();
+std::array<float, 2> g_vrBodyIkHandRoll{RuntimeConfigFile::VrBodyIkHandRoll(0), RuntimeConfigFile::VrBodyIkHandRoll(1)};
 bool g_vrFirstPersonToggleClick = RuntimeConfigFile::VrFirstPersonToggleClick();
 // Set from any thread by the right-thumbstick click, applied on the game thread.
 std::atomic<bool> g_firstPersonToggleRequested{false};
@@ -179,8 +222,15 @@ bool g_vrObjectCulling = RuntimeConfigFile::VrObjectCulling();
 bool g_vrHandSteering = RuntimeConfigFile::VrHandSteering();
 constexpr std::array<const char*, 3> kVrCockpitItemHands{"Left", "Right", "Off"};
 bool g_vrCockpitItemThrow = RuntimeConfigFile::VrCockpitItemThrow();
-int g_vrCockpitItemHand = RuntimeConfigFile::VrCockpitItemHand() == "right" ? 1 :
-                          RuntimeConfigFile::VrCockpitItemHand() == "off" ? 2 : 0;
+float g_vrCockpitItemSize = RuntimeConfigFile::VrCockpitItemSize();
+// kVrCockpitItemHands' index of [vr] cockpit_item_hand's spelling.
+int VrCockpitItemHandIndex(std::string_view hand) {
+    return hand == "right" ? 1 : hand == "off" ? 2 : 0;
+}
+int VrCockpitItemHandFromConfig() {
+    return VrCockpitItemHandIndex(RuntimeConfigFile::VrCockpitItemHand());
+}
+int g_vrCockpitItemHand = VrCockpitItemHandFromConfig();
 mkw::vr::WheelTuning g_vrWheelTuning = RuntimeConfigFile::VrWheelTuning();
 float g_vrFirstPersonHeadUp = RuntimeConfigFile::VrFirstPersonHeadUpMeters();
 float g_vrFirstPersonHeadForward = RuntimeConfigFile::VrFirstPersonHeadForwardMeters();
@@ -188,14 +238,22 @@ float g_vrFirstPersonHeadRight = RuntimeConfigFile::VrFirstPersonHeadRightMeters
 bool g_vrFirstPersonHideDriver = RuntimeConfigFile::VrFirstPersonHideDriver();
 constexpr std::array<uint32_t, 5> kVrInterpolationFps{0, 1, 72, 90, 120};
 constexpr std::array<const char*, 5> kVrInterpolationLabels{"Off", "Auto", "72", "90", "120"};
-int g_vrFrameInterpolationMode = [] {
+int VrFrameInterpolationModeFromConfig() {
     const auto value = RuntimeConfigFile::VrFrameInterpolationFps();
     return static_cast<int>(std::find(kVrInterpolationFps.begin(), kVrInterpolationFps.end(), value) -
                             kVrInterpolationFps.begin());
-}();
-// [vr] refresh_rate choices; a value set in Config.toml outside them is shown as it is.
-constexpr std::array<uint32_t, 5> kVrRefreshRates{0, 72, 90, 120, 144};
-uint32_t g_vrRefreshRate = RuntimeConfigFile::VrRefreshRate();
+}
+int g_vrFrameInterpolationMode = VrFrameInterpolationModeFromConfig();
+// [vr] refresh_rate as the menu offers it; 0 is the headset's own rate.
+constexpr std::array<uint32_t, 6> kVrRefreshRates{0, 72, 80, 90, 120, 144};
+constexpr std::array<const char*, 6> kVrRefreshRateLabels{"Headset default", "72 Hz", "80 Hz",
+                                                         "90 Hz", "120 Hz", "144 Hz"};
+int VrRefreshRateFromConfig() {
+    const auto value = RuntimeConfigFile::VrRefreshRate();
+    const auto it = std::find(kVrRefreshRates.begin(), kVrRefreshRates.end(), value);
+    return it == kVrRefreshRates.end() ? 0 : static_cast<int>(it - kVrRefreshRates.begin());
+}
+int g_vrRefreshRate = VrRefreshRateFromConfig();
 int g_vrFirstPersonHiddenModel = RuntimeConfigFile::VrFirstPersonHiddenModel();
 bool g_openxrDiagnosticsLogging = RuntimeConfigFile::DiagnosticsOpenXRLogging(false);
 bool g_firstPersonDiagnosticsLogging = RuntimeConfigFile::DiagnosticsFirstPersonLogging(false);
@@ -209,7 +267,7 @@ static_assert(static_cast<int>(AURORA_STEREO_MIRROR_BOTH_EYES) == 1);
 static_assert(static_cast<int>(AURORA_STEREO_MIRROR_LEFT_EYE) == 2);
 static_assert(static_cast<int>(AURORA_STEREO_MIRROR_RIGHT_EYE) == 3);
 static_assert(static_cast<int>(AURORA_STEREO_MIRROR_NONE) == 4);
-int g_vrMirrorView = [] {
+int VrMirrorViewFromConfig() {
     const std::string mode = RuntimeConfigFile::VrMirrorView();
     for (size_t i = 0; i < kVrMirrorViewNames.size(); ++i) {
         if (mode == kVrMirrorViewNames[i]) {
@@ -217,7 +275,8 @@ int g_vrMirrorView = [] {
         }
     }
     return 0;
-}();
+}
+int g_vrMirrorView = VrMirrorViewFromConfig();
 // Config spellings and menu labels for the VR controllers, index-matched to
 // mkw::vr::OpenXRControllerMode.
 constexpr std::array<const char*, 3> kVrControllerModeNames{"wii_remote", "gamepad", "none"};
@@ -246,15 +305,23 @@ int VrFirstPersonRotationIndex(std::string_view mode) {
 int g_vrFirstPersonRotation = VrFirstPersonRotationIndex(RuntimeConfigFile::VrFirstPersonRotation());
 // SDL_SCANCODE_UNKNOWN means unbound, which is also what an unrecognised
 // name in the config file resolves to rather than silently picking a key.
-SDL_Scancode g_vrRecenterScancode = [] {
+SDL_Scancode VrRecenterScancodeFromConfig() {
     const std::string name = RuntimeConfigFile::VrRecenterKey();
     return name.empty() ? SDL_SCANCODE_UNKNOWN
                         : SDL_GetScancodeFromName(name.c_str());
-}();
+}
+SDL_Scancode g_vrRecenterScancode = VrRecenterScancodeFromConfig();
 bool g_vrRecenterRebinding = false;
+// "Reset VR settings" was clicked and waits for its confirmation.
+bool g_vrResetArmed = false;
 float g_vrLeanBackDegrees = RuntimeConfigFile::VrLeanBackDegrees();
 // [vr] render_scale as the slider shows it, in percent of the headset's recommended size.
 int g_vrRenderScalePercent = static_cast<int>(std::lround(RuntimeConfigFile::VrRenderScale() * 100.0f));
+bool g_forceAspect = RuntimeConfigFile::ForceAspectEnabled();
+bool g_widescreen = RuntimeConfigFile::WidescreenEnabled(true);
+#if defined(__APPLE__)
+bool g_metalFxSpatialUpscaling = RuntimeConfigFile::MetalFxSpatialUpscaling(false);
+#endif
 uint32_t g_disabledPostProcessingPaths = RuntimeConfigFile::DisabledPostProcessingPaths();
 std::array<int32_t, PAD_MAX_CONTROLLERS> g_configuredControllerIndices = [] {
     std::array<int32_t, PAD_MAX_CONTROLLERS> indices{};
@@ -307,6 +374,11 @@ uint64_t g_presentedFrame = 0;
 std::atomic_bool g_strapInputAccepted = false;
 std::atomic_uint64_t g_startupDismissFrame = UINT64_MAX;
 constexpr uint64_t kStrapTransitionCoverFrames = 60;
+std::atomic_bool g_bootShadersReady = false;
+bool g_bootShaderNotice = false;
+Clock::time_point g_bootShaderWaitStart{};
+constexpr uint32_t kBootShaderNoticeThreshold = 100;
+constexpr auto kBootShaderWaitLimit = std::chrono::minutes(3);
 
 constexpr std::array<ResolutionItem, 8> kResolutions = {{
     {"Auto (window size)", 0.0f}, {"Native (1x)", 1.0f}, {"1.5x", 1.5f}, {"2x", 2.0f},
@@ -445,10 +517,9 @@ void DrawWiiRemoteAccelerometer(uint32_t port) {
     } else {
         ImGui::TextDisabled("No accelerometer data yet.");
     }
-    // SDL's read of the remote's calibration block often times out over Bluetooth
-    // and it falls back to a nominal zero point, leaving a small per-axis bias;
-    // measured here with the remote at rest.
-    if (WiiRemoteInput::IsAccelCalibrating()) {
+    // Residual per-axis bias left after SDL's factory-calibrated decode, measured
+    // here with the remote at rest.
+    if (WiiRemoteInput::IsAccelCalibrating(port)) {
         ImGui::ProgressBar(WiiRemoteInput::AccelCalibrationProgress(), ImVec2(Scaled(220.0f), 0.0f), "Hold still...");
     } else if (ImGui::Button("Calibrate (remote lying flat, buttons up)")) {
         WiiRemoteInput::StartAccelCalibration(port);
@@ -458,18 +529,20 @@ void DrawWiiRemoteAccelerometer(uint32_t port) {
                           "for about two seconds. Corrects the steering offset of a remote held sideways.");
     }
     ImGui::SameLine();
-    ImGui::BeginDisabled(!RuntimeConfigFile::HasWiiAccelOffset() || WiiRemoteInput::IsAccelCalibrating());
+    const auto stored = WiiRemoteInput::ReadAccelOffset(port);
+    const std::array<double, 3> offset = stored.value_or(std::array<double, 3>{});
+    const bool calibrated = offset[0] != 0.0 || offset[1] != 0.0 || offset[2] != 0.0;
+    ImGui::BeginDisabled(!calibrated || WiiRemoteInput::IsAccelCalibrating(port));
     if (ImGui::Button("Clear calibration")) {
-        WiiRemoteInput::ClearAccelCalibration();
+        WiiRemoteInput::ClearAccelCalibration(port);
     }
     ImGui::EndDisabled();
-    if (const char* message = WiiRemoteInput::AccelCalibrationMessage()) {
+    if (const char* message = WiiRemoteInput::AccelCalibrationMessage(port)) {
         ImGui::TextWrapped("%s", message);
-    } else if (RuntimeConfigFile::HasWiiAccelOffset()) {
-        const std::array<double, 3> offset = RuntimeConfigFile::WiiAccelOffset();
+    } else if (calibrated) {
         ImGui::TextDisabled("Stored offset: x %+.3f  y %+.3f  z %+.3f g", offset[0], offset[1], offset[2]);
     } else {
-        ImGui::TextDisabled("Not calibrated (using SDL's zero point; see console.log for \"fallback accelerometer calibration\").");
+        ImGui::TextDisabled("No trim stored.");
     }
 }
 
@@ -579,7 +652,7 @@ const char* KeyBindingName(int scancode) {
     }
 }
 
-enum class RebindKind { KeyboardButton, KeyboardAxis, Controller, MuteHotkey };
+enum class RebindKind { KeyboardButton, KeyboardAxis, Controller, MuteHotkey, VoiceHotkey };
 struct RebindState {
     bool active = false;
     bool openPopup = false;
@@ -645,6 +718,10 @@ void CompleteRebind(uint32_t value) {
         if (alternateValue != PAD_NATIVE_BUTTON_INVALID) config += ',' + NativeBindingConfig(alternateValue);
         for (size_t i = 0; i < kControllerButtons.size(); ++i)
             if (kControllerButtons[i].padButton == capture.target) RuntimeConfigFile::SetControllerButton(i, config);
+    } else if (capture.kind == RebindKind::VoiceHotkey) {
+        VoiceChat::SetHotkey(capture.target, static_cast<int>(static_cast<int32_t>(value)));
+        g_rebind.active = false;
+        return;
     } else if (capture.kind == RebindKind::MuteHotkey) {
         g_muteHotkey = static_cast<int32_t>(value);
         RuntimeConfigFile::SetMuteHotkey(g_muteHotkey);
@@ -672,7 +749,7 @@ void DrawRebindPrompt() {
         ImGui::Text("Rebind: %s", g_rebind.label.c_str());
         ImGui::TextUnformatted(g_rebind.kind == RebindKind::Controller
             ? "Press a controller button, pull a trigger, or move a stick."
-            : g_rebind.kind == RebindKind::MuteHotkey
+            : g_rebind.kind == RebindKind::MuteHotkey || g_rebind.kind == RebindKind::VoiceHotkey
                 ? "Press a keyboard key."
                 : "Press a keyboard key or click a mouse button.");
         ImGui::TextUnformatted("Release any held input first. Backspace or Delete clears the mapping.");
@@ -697,6 +774,7 @@ void DrawRebindPrompt() {
             const uint32_t mouse = SDL_GetMouseState(nullptr, nullptr);
             for (int i = 1; i <= 5 && g_rebind.active; ++i)
                 if (!overControl && g_rebind.kind != RebindKind::MuteHotkey &&
+                    g_rebind.kind != RebindKind::VoiceHotkey &&
                     (mouse & ~g_rebind.mouse & (1u << (i - 1))) != 0) CompleteRebind(static_cast<uint32_t>(-i - 1));
             g_rebind.mouse = mouse;
         } else if (g_rebind.active && SDL_GetKeyboardFocus() != nullptr && g_rebind.kind == RebindKind::Controller) {
@@ -727,6 +805,11 @@ void DrawKeyBinding(const char* label, int scancode, RebindKind kind, uint16_t t
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
     ImGui::TextUnformatted(label);
 
+}
+
+// Voice chat's push-to-talk, mute and deafen keys (VoiceChat::DrawSettings).
+void DrawVoiceHotkey(const char* label, int scancode, int target) {
+    DrawKeyBinding(label, scancode, RebindKind::VoiceHotkey, static_cast<uint16_t>(target), Scaled(150.0f));
 }
 
 bool DrawKeyboardSettings(uint32_t port) {
@@ -918,6 +1001,69 @@ void DrawVrControllerSettings() {
     }
 }
 
+const char* TrickDirectionLabel(MotionTrick::Direction direction) {
+    switch (direction) {
+    case MotionTrick::Direction::Up: return "up";
+    case MotionTrick::Direction::Down: return "down";
+    case MotionTrick::Direction::Left: return "left";
+    case MotionTrick::Direction::Right: return "right";
+    default: return "";
+    }
+}
+
+void DrawMotionTrickSettings(uint32_t port) {
+    const MotionTrick::PortStatus status = MotionTrick::Status(port);
+    const bool hasMotion = MotionTrick::PortHasMotion(port) && !status.sensorsUnavailable;
+    bool enabled = MotionTrick::Enabled();
+    ImGui::BeginDisabled(!hasMotion && !enabled);
+    if (ImGui::Checkbox("Shake to trick", &enabled)) {
+        MotionTrick::SetEnabled(enabled);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(hasMotion
+            ? "Flick the controller to trick off ramps, or to wheelie on a bike, like shaking a Wii Remote.\n"
+              "The flick direction picks the trick. The D-pad keeps working. Applies to every player."
+            : "Steam Input can hide a controller's motion sensor; turn it off for this game to use it here.");
+    }
+    if (!hasMotion) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(no motion sensor)");
+        return;
+    }
+    if (!enabled) {
+        return;
+    }
+
+    ImGui::Indent();
+    int sensitivity = MotionTrick::Sensitivity();
+    ImGui::SetNextItemWidth(Scaled(160.0f));
+    if (ImGui::SliderInt("Sensitivity##motion", &sensitivity, MotionTrick::kMinSensitivity,
+                         MotionTrick::kMaxSensitivity, "%d", ImGuiSliderFlags_AlwaysClamp)) {
+        MotionTrick::SetSensitivity(sensitivity);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Higher reacts to smaller flicks. Lower it if you trick or wheelie by accident while steering.");
+    }
+
+    constexpr float kMeterScale = 1.5f;
+    const ImVec2 meterPos = ImGui::GetCursorScreenPos();
+    const ImVec2 meterSize(Scaled(160.0f), ImGui::GetFrameHeight() * 0.6f);
+    ImGui::ProgressBar(std::min(status.intensity / kMeterScale, 1.0f), meterSize, "");
+    const float thresholdX = meterPos.x + meterSize.x / kMeterScale;
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(thresholdX, meterPos.y), ImVec2(thresholdX, meterPos.y + meterSize.y),
+                                        ImGui::GetColorU32(ImGuiCol_Text), 2.0f);
+    ImGui::SameLine();
+    const bool recent = status.lastTrick != MotionTrick::Direction::None &&
+                        MotionTrick::NowUs() - status.lastTrickUs < 700'000;
+    if (recent) {
+        ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.0f), "Trick! (%s)", TrickDirectionLabel(status.lastTrick));
+    } else {
+        ImGui::TextDisabled("Flick to test");
+    }
+    ImGui::Unindent();
+}
+
 void DrawControllerSettings() {
     // First, since the per-port settings below stop early when a port has nothing to show.
     DrawVrControllerSettings();
@@ -958,8 +1104,15 @@ void DrawControllerSettings() {
     if (ImGui::BeginMenu("Assign connected controller")) {
         for (uint32_t index = 0; index < controllerCount; ++index) {
             const char* name = PADGetNameForControllerIndex(index);
+            std::string label = name != nullptr ? name : "Unknown controller";
+            for (int port = 0; port < PAD_MAX_CONTROLLERS; ++port) {
+                if (PADGetIndexForPort(port) == static_cast<s32>(index)) {
+                    label += " (Port " + std::to_string(port + 1) + ")";
+                    break;
+                }
+            }
             ImGui::PushID(static_cast<int>(index));
-            if (ImGui::MenuItem(name != nullptr ? name : "Unknown controller")) {
+            if (ImGui::MenuItem(label.c_str())) {
                 PADSetPortForIndex(index, selectedGamePort);
                 g_configuredControllerIndices.fill(std::numeric_limits<int32_t>::min());
                 ApplyConfiguredMappings();
@@ -967,6 +1120,15 @@ void DrawControllerSettings() {
             ImGui::PopID();
         }
         ImGui::EndMenu();
+    }
+
+    if (WiiRemoteInput::IsRemoteChannel(selectedGamePort)) {
+        ImGui::TextDisabled("The game reads this controller as a Wii Remote, so the button mapping does not apply.");
+        DrawRumbleSettings();
+        return;
+    }
+    if (PADGetIndexForPort(selectedGamePort) >= 0) {
+        DrawMotionTrickSettings(selectedGamePort);
     }
 
     uint32_t mappingCount = 0;
@@ -1180,13 +1342,24 @@ void DrawAudioSettings() {
         MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
         RuntimeConfigFile::SetAttenuateMusicWhenMediaPlays(g_attenuateMusicWhenMediaPlays);
     }
+#if defined(__APPLE__)
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "Detects other apps with active audio output on macOS 14.2 or later. "
+            "Apps that keep an output stream running silently may keep game music muted.");
+    }
+#endif
     if (g_attenuateMusicWhenMediaPlays) {
         if (MusicAttenuation::IsExternalMediaPlaying()) {
             ImGui::TextDisabled("External media is playing; game music is muted.");
         } else if (!MusicAttenuation::IsMediaControlInitializationComplete()) {
-            ImGui::TextDisabled("Waiting for media controls...");
+            ImGui::TextDisabled("Checking external audio...");
         } else if (!MusicAttenuation::IsMediaControlAvailable()) {
+#if defined(__APPLE__)
+            ImGui::TextDisabled("External audio detection unavailable (requires macOS 14.2 or later).");
+#else
             ImGui::TextDisabled("Media controls are unavailable.");
+#endif
         } else {
             ImGui::TextDisabled("No external media is currently playing.");
         }
@@ -1201,7 +1374,7 @@ void DrawAudioSettings() {
 void ApplyVrHudVirtualScreen() {
     const float unitsPerMeter = mkw::vr::MkwVRPolicyGetSnapshot().EffectiveUnitsPerMeter();
     aurora_set_stereo_hud_screen(g_vrHudVirtualScreen,
-                                 RuntimeConfigFile::VrHudWidthMeters(2.4f) * unitsPerMeter,
+                                 RuntimeConfigFile::VrHudWidthMeters() * unitsPerMeter,
                                  RuntimeConfigFile::VrHudDistanceMeters(2.0f) * unitsPerMeter);
 }
 
@@ -1243,6 +1416,30 @@ void DrawVrSteeringWheelSettings() {
                           "it to steer, with one hand or both. Releasing both grips gives steering "
                           "back to the stick, which still aims items.");
     }
+    // The full-lock angles, shown as sensitivities.
+    ImGui::BeginDisabled(!g_vrHandSteering);
+    bool sensitivityChanged = false;
+    sensitivityChanged |= ImGui::SliderFloat("Hand steering sensitivity (kart)", &g_vrWheelTuning.kartDegrees,
+                                             RuntimeConfigFile::kVrWheelDegreesMin,
+                                             RuntimeConfigFile::kVrWheelDegreesMax, "%.0f deg to full lock");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("How far you turn the kart's wheel with your hands for full steering (default "
+                          "%.0f deg). Lower is more sensitive: less turning. The stick steers as before; at "
+                          "full stick the wheel shows this angle. Needs Hand steering.",
+                          RuntimeConfigFile::kVrWheelKartDegreesDefault);
+    }
+    sensitivityChanged |= ImGui::SliderFloat("Hand steering sensitivity (bike)", &g_vrWheelTuning.bikeDegrees,
+                                             RuntimeConfigFile::kVrWheelDegreesMin,
+                                             RuntimeConfigFile::kVrWheelDegreesMax, "%.0f deg to full lock");
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("How far you turn the bike's handlebar with your hands for full steering "
+                          "(default 45 deg). Lower is more sensitive: less turning. The stick steers as "
+                          "before; at full stick the handlebar shows this angle. Needs Hand steering.");
+    }
+    if (sensitivityChanged) {
+        RuntimeConfigFile::SetVrWheelTuning(g_vrWheelTuning);
+    }
+    ImGui::EndDisabled();
     if (ImGui::Combo("Item in cockpit hand", &g_vrCockpitItemHand,
                      kVrCockpitItemHands.data(), static_cast<int>(kVrCockpitItemHands.size()))) {
         RuntimeConfigFile::SetVrCockpitItemHand(
@@ -1250,7 +1447,7 @@ void DrawVrSteeringWheelSettings() {
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Show Player 1's settled inventory item above this palm. "
-                          "Triple items show their remaining count. Using or losing the item hides it.");
+                          "A triple shows what is left of it as copies. Using or losing the item hides it.");
     }
     ImGui::BeginDisabled(g_vrCockpitItemHand == 2);
     if (ImGui::Checkbox("Throw the item by swinging that hand", &g_vrCockpitItemThrow)) {
@@ -1262,8 +1459,34 @@ void DrawVrSteeringWheelSettings() {
                           "reads for an aimed throw. Swinging while holding the item button throws the "
                           "trailed item.");
     }
+    if (ImGui::SliderFloat("Held item size", &g_vrCockpitItemSize, RuntimeConfigFile::kVrCockpitItemSizeMin,
+                           RuntimeConfigFile::kVrCockpitItemSizeMax, "%.2f m")) {
+        RuntimeConfigFile::SetVrCockpitItemSize(g_vrCockpitItemSize);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("How big the item in your hand is, across its largest side (default %.2g m).",
+                          RuntimeConfigFile::kVrCockpitItemSizeDefault);
+    }
     ImGui::EndDisabled();
-#if defined(MKW_VR_STANDALONE)
+#if defined(MKW_PLATFORM_VISIONOS)
+    // The Vision Pro has nothing but hands, and shows the wearer's own.
+    ImGui::BeginDisabled(!g_vrHandSteering);
+    if (ImGui::Checkbox("Drive with your hands", &g_vrHandTracking)) {
+        RuntimeConfigFile::SetVrHandTracking(g_vrHandTracking);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "%s", mkw::vr::OpenXRHandTrackingAvailable()
+                      ? "Close a hand on the wheel to hold it, which also holds the gas, and turn it to "
+                        "steer; pinch with an open free hand to use an item; flick your hands up for a "
+                        "trick; pinch your little finger to pause. In menus, a pinch is A. Choose "
+                        "Automatic drift. Off, a fist near the wheel still takes hold of it and the "
+                        "finger pinches are the controller's buttons."
+                      : "This session started with hand steering and this option off, so it applies "
+                        "after a restart.");
+    }
+    ImGui::EndDisabled();
+#elif defined(MKW_VR_STANDALONE)
     ImGui::BeginDisabled(!g_vrHandSteering && g_vrCockpitItemHand == 2);
     if (ImGui::Checkbox("Tracked hands", &g_vrHandTracking)) {
         RuntimeConfigFile::SetVrHandTracking(g_vrHandTracking);
@@ -1277,12 +1500,16 @@ void DrawVrSteeringWheelSettings() {
                         "hand on the wheel to hold it, which also holds the gas; pinch with a free hand "
                         "to use an item; flick your hands up for a trick; pinch with your left palm "
                         "facing you to pause. In menus, a right pinch is A. Choose Automatic drift. "
+                        "With Character body on, the cockpit hands are your character's own, which "
+                        "follow your hands, held controllers or bare, but not your fingers. "
                         "Needs hand tracking on in the headset's settings."
                       : "The cockpit hands follow your own, from the controllers' touch sensors or, "
                         "with the controllers put down, the headset's cameras. This session started "
                         "with hand steering and tracked hands off, so it applies after a restart.");
     }
     ImGui::EndDisabled();
+#endif
+#if defined(MKW_VR_STANDALONE) || defined(MKW_PLATFORM_VISIONOS)
     if (g_vrHandSteering && g_vrHandTracking) {
         const mkw::vr::DrivingSnapshot driving = mkw::vr::OpenXRReadDriving();
         const auto hand = [&](size_t side) {
@@ -1297,12 +1524,6 @@ void DrawVrSteeringWheelSettings() {
 #endif
     if (g_vrHandSteering && ImGui::TreeNode("Hand steering tuning")) {
         bool changed = false;
-        changed |= ImGui::SliderFloat("Kart full lock (degrees)", &g_vrWheelTuning.kartDegrees,
-                                      RuntimeConfigFile::kVrWheelDegreesMin,
-                                      RuntimeConfigFile::kVrWheelDegreesMax, "%.0f");
-        changed |= ImGui::SliderFloat("Bike full lock (degrees)", &g_vrWheelTuning.bikeDegrees,
-                                      RuntimeConfigFile::kVrWheelDegreesMin,
-                                      RuntimeConfigFile::kVrWheelDegreesMax, "%.0f");
         changed |= ImGui::SliderFloat("Grab reach (m)", &g_vrWheelTuning.grabDistance,
                                       RuntimeConfigFile::kVrWheelGrabDistanceMin,
                                       RuntimeConfigFile::kVrWheelGrabDistanceMax, "%.2f");
@@ -1317,7 +1538,12 @@ void DrawVrSteeringWheelSettings() {
                                       RuntimeConfigFile::kVrWheelTrackingGraceMax, "%.2f");
         changed |= ImGui::Checkbox("Grab and release pulse", &g_vrWheelTuning.haptics);
         if (ImGui::Button("Reset hand steering tuning")) {
+            // The sensitivities above are not part of the tuning.
+            const float kartDegrees = g_vrWheelTuning.kartDegrees;
+            const float bikeDegrees = g_vrWheelTuning.bikeDegrees;
             g_vrWheelTuning = {};
+            g_vrWheelTuning.kartDegrees = kartDegrees;
+            g_vrWheelTuning.bikeDegrees = bikeDegrees;
             changed = true;
         }
         if (changed) {
@@ -1341,6 +1567,23 @@ void DrawVrSteeringWheelSettings() {
 
 void DrawGraphicsSettings() {
     g_displayMode = static_cast<int>(aurora_get_display_mode());
+    if (ImGui::BeginCombo("Aspect ratio (restart required)", g_widescreen ? "16:9" : "4:3")) {
+        if (ImGui::Selectable("16:9", g_widescreen)) {
+            g_widescreen = true;
+            RuntimeConfigFile::SetWidescreen(true);
+        }
+        if (ImGui::Selectable("4:3", !g_widescreen)) {
+            g_widescreen = false;
+            RuntimeConfigFile::SetWidescreen(false);
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::Checkbox("Force aspect ratio", &g_forceAspect)) {
+        SetMkwForceAspect(g_forceAspect);
+        RuntimeConfigFile::SetForceAspect(g_forceAspect);
+    }
+    ImGui::TextDisabled("Keep the current aspect ratio with black bars when the window has another shape.");
+    ImGui::Separator();
     struct EffectFlag {
         const char* label;
         uint32_t flag;
@@ -1415,6 +1658,36 @@ void DrawGraphicsSettings() {
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
     ImGui::TextDisabled("Frame interpolation is experimental, you might find visual artifacts");
     ImGui::PopTextWrapPos();
+#if defined(__APPLE__)
+    const bool metalFxSupported = aurora_is_metalfx_spatial_supported();
+    ImGui::BeginDisabled(!metalFxSupported);
+    if (ImGui::Checkbox("MetalFX spatial upscaling", &g_metalFxSpatialUpscaling)) {
+        aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
+        RuntimeConfigFile::SetMetalFxSpatialUpscaling(g_metalFxSpatialUpscaling);
+    }
+    ImGui::EndDisabled();
+    switch (aurora_get_metalfx_status()) {
+    case AURORA_METALFX_ACTIVE:
+        ImGui::TextDisabled("Active: upscaling the game image before the overlay.");
+        break;
+    case AURORA_METALFX_NOT_UPSCALING:
+        ImGui::TextDisabled("Choose a lower internal resolution to use MetalFX.");
+        break;
+    case AURORA_METALFX_UNSUPPORTED:
+        ImGui::TextDisabled("Requires macOS 13+, Metal, and a MetalFX-capable GPU.");
+        break;
+    case AURORA_METALFX_ERROR:
+        ImGui::TextDisabled("Unavailable after a renderer error; toggle off and on to retry.");
+        break;
+    case AURORA_METALFX_DISABLED:
+        if (metalFxSupported) {
+            ImGui::TextDisabled("Render below output resolution for sharper lower-cost output.");
+        } else {
+            ImGui::TextDisabled("MetalFX spatial upscaling is unavailable on this device.");
+        }
+        break;
+    }
+#endif
     if (ImGui::Checkbox("Disable copy filter", &g_disableCopyFilter)) {
         aurora_set_disable_copy_filter(g_disableCopyFilter);
         RuntimeConfigFile::SetDisableCopyFilter(g_disableCopyFilter);
@@ -1423,11 +1696,95 @@ void DrawGraphicsSettings() {
         aurora_set_skip_unready_pipelines(g_skipUnreadyPipelines);
         RuntimeConfigFile::SetSkipUnreadyPipelines(g_skipUnreadyPipelines);
     }
+    if (ImGui::Checkbox("VSync", &g_vsync)) {
+        aurora_enable_vsync(g_vsync);
+        RuntimeConfigFile::SetVsync(g_vsync);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("The desktop window only. A headset paces itself and is never affected.");
+    }
     if (ImGui::Checkbox("Show FPS", &g_showFps)) {
         RuntimeConfigFile::SetShowFps(g_showFps);
     }
     ImGui::Separator();
     ImGui::Text("Graphics API: %s", GraphicsApiDisplayName());
+}
+
+// "Reset VR settings": every setting of the VR and Camera tabs back to its default and applied at
+// once, as each row applies its own. The config forgets them (ResetVrPreferences), so the defaults
+// are the runtime's own for this platform, and the rows read them back from there. The Enable
+// OpenXR switch and the controllers keep theirs.
+void ResetVrSettings() {
+    RuntimeConfigFile::ResetVrPreferences();
+    g_vrHudVirtualScreen = RuntimeConfigFile::VrHudVirtualScreen(true);
+    g_vrRaceView = static_cast<int>(RuntimeConfigFile::GetVrRaceView());
+    g_vrFlatScreen = g_vrRaceView == static_cast<int>(RuntimeConfigFile::VrRaceView::FlatScreen);
+    g_vrRaceIntroView = RuntimeConfigFile::VrFlatRaceIntro() ? 1 : 0;
+#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+    g_vrPassthrough = RuntimeConfigFile::VrPassthrough();
+#endif
+#if defined(MKW_VR_STANDALONE) || defined(MKW_PLATFORM_VISIONOS)
+    g_vrHandTracking = RuntimeConfigFile::VrHandTracking();
+#endif
+#if defined(MKW_VR_STANDALONE)
+    g_vrFoveation = static_cast<int>(RuntimeConfigFile::VrFoveationLevelIndex(RuntimeConfigFile::VrFoveation()));
+    g_vrEyeTrackedFoveation = RuntimeConfigFile::VrEyeTrackedFoveation();
+#endif
+    g_vrRepeatFrames = RuntimeConfigFile::VrRepeatFrames();
+    g_vrAdaptiveResolution = RuntimeConfigFile::VrAdaptiveResolution();
+    g_vrFirstPerson = RuntimeConfigFile::VrFirstPerson();
+    g_vrBulletBillCamera = VrBulletBillCameraIndex(RuntimeConfigFile::VrBulletBillCamera());
+    g_vrBodyIk = RuntimeConfigFile::VrBodyIk();
+    g_vrBodyIkHandsOnly = RuntimeConfigFile::VrBodyIkHandsOnly();
+    g_vrRealArms = RuntimeConfigFile::VrRealArms();
+    g_vrBodyIkHandRoll = {RuntimeConfigFile::VrBodyIkHandRoll(0), RuntimeConfigFile::VrBodyIkHandRoll(1)};
+    g_vrFirstPersonToggleClick = RuntimeConfigFile::VrFirstPersonToggleClick();
+    g_vrFirstPersonUnitsPerMeter = RuntimeConfigFile::VrFirstPersonUnitsPerMeter();
+    g_vrFirstPersonSeat = RuntimeConfigFile::VrFirstPersonSeat() == "custom" ? 1 : 0;
+    g_vrCockpitUnitsPerMeter = RuntimeConfigFile::VrCockpitUnitsPerMeter();
+    g_vrSteeringWheel = RuntimeConfigFile::VrSteeringWheel();
+    g_vrNativeSteeringWheel = RuntimeConfigFile::VrNativeSteeringWheel();
+    g_vrPlaceholderSteeringWheel = RuntimeConfigFile::VrPlaceholderSteeringWheel();
+    g_vrObjectCulling = RuntimeConfigFile::VrObjectCulling();
+    g_vrHandSteering = RuntimeConfigFile::VrHandSteering();
+    g_vrCockpitItemThrow = RuntimeConfigFile::VrCockpitItemThrow();
+    g_vrCockpitItemSize = RuntimeConfigFile::VrCockpitItemSize();
+    g_vrCockpitItemHand = VrCockpitItemHandFromConfig();
+    g_vrWheelTuning = RuntimeConfigFile::VrWheelTuning();
+    g_vrFirstPersonHeadUp = RuntimeConfigFile::VrFirstPersonHeadUpMeters();
+    g_vrFirstPersonHeadForward = RuntimeConfigFile::VrFirstPersonHeadForwardMeters();
+    g_vrFirstPersonHeadRight = RuntimeConfigFile::VrFirstPersonHeadRightMeters();
+    g_vrFirstPersonHideDriver = RuntimeConfigFile::VrFirstPersonHideDriver();
+    g_vrFrameInterpolationMode = VrFrameInterpolationModeFromConfig();
+    g_vrRefreshRate = VrRefreshRateFromConfig();
+    g_vrFirstPersonHiddenModel = RuntimeConfigFile::VrFirstPersonHiddenModel();
+    g_vrMirrorView = VrMirrorViewFromConfig();
+    g_vrFirstPersonRotation = VrFirstPersonRotationIndex(RuntimeConfigFile::VrFirstPersonRotation());
+    g_vrRecenterScancode = VrRecenterScancodeFromConfig();
+    g_vrRecenterRebinding = false;
+    g_vrLeanBackDegrees = RuntimeConfigFile::VrLeanBackDegrees();
+    g_vrRenderScalePercent = static_cast<int>(std::lround(RuntimeConfigFile::VrRenderScale() * 100.0f));
+
+    const auto view = static_cast<RuntimeConfigFile::VrRaceView>(g_vrRaceView);
+    mkw::vr::MkwVRPolicySetImmersiveRaces(!g_vrFlatScreen);
+    mkw::vr::OpenXRSetImmersiveWindow(view == RuntimeConfigFile::VrRaceView::ImmersiveWindow);
+    mkw::vr::MkwVRPolicySetRaceIntroOnScreen(g_vrRaceIntroView == 1);
+    mkw::vr::OpenXRSetRenderScale(RuntimeConfigFile::VrRenderScale());
+#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
+    mkw::vr::OpenXRSetPassthrough(g_vrPassthrough);
+#endif
+#if defined(MKW_VR_STANDALONE)
+    aurora_set_stereo_foveation(static_cast<uint32_t>(g_vrFoveation));
+#endif
+    mkw::vr::OpenXRSetDisplayRefreshRate(kVrRefreshRates[static_cast<size_t>(g_vrRefreshRate)]);
+    mkw::vr::OpenXRSetFrameInterpolationFps(RuntimeConfigFile::VrFrameInterpolationFps());
+    aurora_set_stereo_mirror_view(static_cast<AuroraStereoMirrorView>(g_vrMirrorView));
+    mkw::vr::OpenXRSetLeanBackDegrees(g_vrLeanBackDegrees);
+    // The virtual screen's metres are converted at the first-person scale, so it follows.
+    mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
+    mkw::vr::MkwVRObjectCullingApplyConfiguredSettings();
+    ApplyVrHudVirtualScreen();
+    RT_LOG(RT_TAG_RUNTIME) << "[settings] VR and Camera settings reset to their defaults" << std::endl;
 }
 
 // The VR settings live in their own top-bar menu: they are a self-contained
@@ -1444,7 +1801,8 @@ void DrawVrSettings() {
     }
     ImGui::TextDisabled("OpenXR mode changes take effect after restarting the game.");
     // Everything below is live, unlike the enable toggle, so it is left usable either way: set
-    // before a restart it is simply what the next session starts on.
+    // before a restart it is simply what the next session starts on. The lean-back angle is on
+    // the Camera tab.
     if (ImGui::Combo("Race view", &g_vrRaceView, kVrRaceViewLabels.data(),
                      static_cast<int>(kVrRaceViewLabels.size()))) {
         const auto view = static_cast<RuntimeConfigFile::VrRaceView>(g_vrRaceView);
@@ -1461,8 +1819,25 @@ void DrawVrSettings() {
             "stereo view but shows it only through a window where the menu screen sits, with "
             "your room around it on the Quest (black elsewhere); look through it from another "
             "angle and the view shifts as through a real window. Flat screen plays races on "
-            "the menu screen through the game's own camera; the Camera settings and the lean-back "
-            "angle do not apply to it. Applies immediately.");
+            "the menu screen through the game's own camera; the Camera settings do not apply to "
+            "it. Applies immediately.");
+    }
+    // Flat Screen mode keeps the whole race on the screen, its intro included.
+    ImGui::BeginDisabled(g_vrFlatScreen);
+    if (ImGui::Combo("Race intro", &g_vrRaceIntroView, kVrRaceIntroLabels.data(),
+                     static_cast<int>(kVrRaceIntroLabels.size()))) {
+        const bool flat = g_vrRaceIntroView == 1;
+        RuntimeConfigFile::SetVrFlatRaceIntro(flat);
+        mkw::vr::MkwVRPolicySetRaceIntroOnScreen(flat);
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "How each race's intro, the course preview before the countdown, is shown. Flat screen "
+            "plays it on the menu screen, and the race turns immersive (or the immersive window) at "
+            "the countdown, as the cockpit camera takes over. Immersive shows it as the race view "
+            "above does. Flat screen as the race view keeps the intro on the screen either way. "
+            "Applies immediately, during an intro too.");
     }
 
     ImGui::Separator();
@@ -1494,8 +1869,7 @@ void DrawVrSettings() {
                                 eyes.scaled_height, g_vrRenderScalePercent);
         }
     }
-#if defined(MKW_VR_STANDALONE)
-#if defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)
+#if (defined(__ANDROID__) && !defined(MKW_HEADSET_STEAM_FRAME)) || defined(MKW_PLATFORM_VISIONOS)
     if (ImGui::Checkbox("Passthrough around the menu screen", &g_vrPassthrough)) {
         mkw::vr::OpenXRSetPassthrough(g_vrPassthrough);
         RuntimeConfigFile::SetVrPassthrough(g_vrPassthrough);
@@ -1508,6 +1882,7 @@ void DrawVrSettings() {
             "around them too. Applies immediately.");
     }
 #endif
+#if defined(MKW_VR_STANDALONE)
     // Shows the live level Aurora holds.
     g_vrFoveation = static_cast<int>(aurora_get_stereo_foveation());
     if (ImGui::Combo("Foveated rendering", &g_vrFoveation, kVrFoveationLabels.data(),
@@ -1537,29 +1912,6 @@ void DrawVrSettings() {
             "applies immediately; turning it on needs a restart if the session started without it.");
     }
 #endif
-    {
-        const auto rateLabel = [](uint32_t hz) {
-            return hz == 0 ? std::string("Headset's own") : std::to_string(hz) + " Hz";
-        };
-        if (ImGui::BeginCombo("Headset refresh rate", rateLabel(g_vrRefreshRate).c_str())) {
-            for (const uint32_t hz : kVrRefreshRates) {
-                if (ImGui::Selectable(rateLabel(hz).c_str(), hz == g_vrRefreshRate) && hz != g_vrRefreshRate) {
-                    g_vrRefreshRate = hz;
-                    // The XR thread follows the setting and asks the runtime for it.
-                    RuntimeConfigFile::SetVrRefreshRate(hz);
-                }
-            }
-            ImGui::EndCombo();
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip(
-                "Asks the headset for this display rate. The game runs at 60 FPS, so 120 Hz shows every "
-                "frame for exactly two refreshes, where 72 and 90 Hz hold some frames longer than others. "
-                "Only runtimes that let apps choose (XR_FB_display_refresh_rate: the Quest, the Steam "
-                "Frame, Virtual Desktop) take it; the Headset line below shows the rate in use. Applies "
-                "immediately.");
-        }
-    }
     if (ImGui::Checkbox("Repeat frames at the headset's rate", &g_vrRepeatFrames)) {
         RuntimeConfigFile::SetVrRepeatFrames(g_vrRepeatFrames);
     }
@@ -1582,6 +1934,19 @@ void DrawVrSettings() {
             "rebuilds the foveation maps. Applies immediately.");
     }
 #endif
+    if (ImGui::Combo("Display refresh rate", &g_vrRefreshRate, kVrRefreshRateLabels.data(),
+                     static_cast<int>(kVrRefreshRateLabels.size()))) {
+        const auto hz = kVrRefreshRates[static_cast<size_t>(g_vrRefreshRate)];
+        mkw::vr::OpenXRSetDisplayRefreshRate(hz);
+        RuntimeConfigFile::SetVrRefreshRate(hz);
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "The headset's refresh rate. With VR frame interpolation every refresh gets a new image, so a "
+            "higher rate is smoother and costs the GPU more. Without it the 60 Hz game frames are repeated: "
+            "at 72 Hz one frame in five is shown twice, at 120 Hz every frame twice. Only runtimes that let "
+            "apps choose take it (the Quest, Quest Link, the Steam Frame); elsewhere set the rate in your VR runtime. Applies immediately.");
+    }
     if (ImGui::Combo("VR frame interpolation (experimental)", &g_vrFrameInterpolationMode,
                      kVrInterpolationLabels.data(), static_cast<int>(kVrInterpolationLabels.size()))) {
         const auto target = kVrInterpolationFps[static_cast<size_t>(g_vrFrameInterpolationMode)];
@@ -1626,8 +1991,8 @@ void DrawVrSettings() {
             "Makes where you are sitting right now the centre of the view, and brings "
             "the menu screen back upright in front of you. The race view moves in "
             "position only, so the horizon stays level and forward is unchanged; use "
-            "your headset's own recenter to change forward. In cockpit view it also "
-            "remeasures the seat when the driver is straight, undamaged and normal size.");
+            "your headset's own recenter to change forward. In cockpit view your head "
+            "goes back to the driver's eyes; the seat itself is kept.");
     }
     ImGui::SameLine();
     // Click to arm, then the next key press is captured in HandleEvents.
@@ -1648,22 +2013,6 @@ void DrawVrSettings() {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Click to rebind. Esc cancels, Backspace unbinds.");
         }
-    }
-    ImGui::BeginDisabled(g_vrFlatScreen);
-    if (ImGui::SliderFloat("Lean back angle (deg)", &g_vrLeanBackDegrees,
-                           -RuntimeConfigFile::kVrLeanBackDegreesLimit,
-                           RuntimeConfigFile::kVrLeanBackDegreesLimit, "%.1f")) {
-        mkw::vr::OpenXRSetLeanBackDegrees(g_vrLeanBackDegrees);
-        RuntimeConfigFile::SetVrLeanBackDegrees(g_vrLeanBackDegrees);
-    }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip(
-            "Tilts the game camera back with you when you play reclined, so set it to "
-            "roughly how far back your seat is and the track comes back in front of you "
-            "instead of above. 0 applies no tilt. Unlike recentering, this deliberately "
-            "does pitch the view, and looking sideways while it is set will roll the "
-            "horizon the way a real recline would.");
     }
 
     ImGui::Separator();
@@ -1696,31 +2045,125 @@ void DrawVrSettings() {
             "Aim at it and pull a trigger to change a setting; push a thumbstick to scroll.\n"
             "While it is open the game does not see the VR controllers.");
     }
+
+    ImGui::Separator();
+    // Asks once more before anything changes: the button turns into the choice.
+    if (!g_vrResetArmed) {
+        if (ImGui::Button("Reset VR settings")) {
+            g_vrResetArmed = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Puts every setting on the VR and Camera tabs back to its default, at once. Enable "
+                "OpenXR VR and the controllers keep theirs.");
+        }
+    } else {
+        ImGui::TextUnformatted("Reset every VR and Camera setting to its default?");
+        if (ImGui::Button("Reset###VrResetConfirm")) {
+            ResetVrSettings();
+            g_vrResetArmed = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel###VrResetCancel")) {
+            g_vrResetArmed = false;
+        }
+    }
 }
 
-// The first-person camera and its cockpit's steering wheel: the F10 bar's Camera menu and the
-// headset panel's Camera tab.
+// For the log lines of a race camera change.
+const char* CameraModeLogName(mkw::vr::CameraMode mode) {
+    return mode == mkw::vr::CameraMode::FirstPerson ? "first person" : "game camera";
+}
+
+// The race camera, from the lean-back angle down to the first-person cockpit's steering wheel: the
+// F10 bar's Camera menu and the headset panel's Camera tab.
 void DrawVrCameraSettings() {
     // All of it shapes the immersive race view, which Flat Screen mode (VR > Race view) replaces.
     if (g_vrFlatScreen) {
         ImGui::TextDisabled("Race view (under VR) is Flat screen: these apply to the immersive views.");
     }
     ImGui::BeginDisabled(g_vrFlatScreen);
-    if (ImGui::Checkbox("First-person camera", &g_vrFirstPerson)) {
+    if (ImGui::SliderFloat("Lean back angle (deg)", &g_vrLeanBackDegrees,
+                           -RuntimeConfigFile::kVrLeanBackDegreesLimit,
+                           RuntimeConfigFile::kVrLeanBackDegreesLimit, "%.1f")) {
+        mkw::vr::OpenXRSetLeanBackDegrees(g_vrLeanBackDegrees);
+        RuntimeConfigFile::SetVrLeanBackDegrees(g_vrLeanBackDegrees);
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "Tilts the game camera back with you when you play reclined, so set it to "
+            "roughly how far back your seat is and the track comes back in front of you "
+            "instead of above. 0 applies no tilt. Unlike recentering (under VR), this "
+            "deliberately does pitch the view, and looking sideways while it is set will "
+            "roll the horizon the way a real recline would.");
+    }
+    ImGui::Separator();
+    int defaultCamera = g_vrFirstPerson ? 1 : 0;
+    if (ImGui::Combo("Default camera", &defaultCamera, kVrCameraModeLabels.data(),
+                     static_cast<int>(kVrCameraModeLabels.size()))) {
+        g_vrFirstPerson = defaultCamera == static_cast<int>(mkw::vr::CameraMode::FirstPerson);
         RuntimeConfigFile::SetVrFirstPerson(g_vrFirstPerson);
         mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Also toggled by clicking the right thumbstick, on the VR controllers or on a gamepad.");
+        ImGui::SetTooltip(
+            "Each race shows the game's own camera during its intro, then starts on this one. "
+            "First person moves the camera to the Player 1 driver's head instead of riding "
+            "behind the kart. Applies during a single-screen race; menus and split-screen are "
+            "unaffected.");
     }
-    if (ImGui::Checkbox("Right thumbstick click toggles it", &g_vrFirstPersonToggleClick)) {
+    // The race in progress: switched here or by the click below, never saved, and
+    // only once the intro is over, which is why it is shown greyed out until then.
+    if (mkw::vr::MkwVRInRace()) {
+        const bool intro = mkw::vr::MkwVRRaceIntroActive();
+        // Split screen, the attract demo and spectating have no single local
+        // racer to sit in, and Flat Screen shows no first person at all.
+        const bool switchable = mkw::vr::MkwVRCameraSwitchAvailable();
+        const mkw::vr::CameraMode selected = mkw::vr::MkwVRSelectedCameraMode();
+        int raceCamera = static_cast<int>(selected);
+        ImGui::BeginDisabled(intro || !switchable);
+        if (ImGui::Combo(intro            ? "This race (after the intro)###VrRaceCamera"
+                         : g_vrFlatScreen ? "This race (not in Flat Screen)###VrRaceCamera"
+                         : !switchable    ? "This race (needs a single local racer)###VrRaceCamera"
+                                          : "This race###VrRaceCamera",
+                         &raceCamera, kVrCameraModeLabels.data(),
+                         static_cast<int>(kVrCameraModeLabels.size()))) {
+            const auto mode = static_cast<mkw::vr::CameraMode>(raceCamera);
+            if (mkw::vr::MkwVRSetCameraMode(mode)) {
+                RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] this race's camera: " << CameraModeLogName(mode)
+                                       << " (settings)" << std::endl;
+            }
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip(
+                "The camera of the race in progress, until it ends; it is not saved, and the next "
+                "race starts on the default camera again. The intro always shows the game's camera.");
+        }
+        if (!g_vrFlatScreen && !intro && selected == mkw::vr::CameraMode::FirstPerson && g_vrBulletBillCamera == 1 &&
+            mkw::vr::MkwVRGetCameraMode() == mkw::vr::CameraMode::Game) {
+            ImGui::TextDisabled("Game camera while you are a Bullet Bill.");
+        }
+    }
+    if (ImGui::Checkbox("Right thumbstick click switches camera", &g_vrFirstPersonToggleClick)) {
         RuntimeConfigFile::SetVrFirstPersonToggleClick(g_vrFirstPersonToggleClick);
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "Moves the camera to the Player 1 driver's head and keeps the horizon level, "
-            "instead of riding behind the kart. Applies during a single-screen race; menus "
-            "and split-screen are unaffected.");
+            "Clicking the right thumbstick, on the VR controllers or on a gamepad, switches this "
+            "race's camera between the game's and first person once the intro is over. The next "
+            "race starts on the default camera again.");
+    }
+    if (ImGui::Combo("Bullet Bill", &g_vrBulletBillCamera, kVrBulletBillCameraLabels.data(),
+                     static_cast<int>(kVrBulletBillCameraLabels.size()))) {
+        RuntimeConfigFile::SetVrBulletBillCamera(
+            kVrBulletBillCameraNames[static_cast<size_t>(g_vrBulletBillCamera)]);
+        mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(
+            "While you are a Bullet Bill in first person: Ride inside keeps the view inside the "
+            "bullet, Game camera shows the game's own camera until it ends.");
     }
     constexpr std::array<const char*, 2> kSeatLabels{"Cockpit", "Custom"};
     if (ImGui::Combo("Seat", &g_vrFirstPersonSeat, kSeatLabels.data(), static_cast<int>(kSeatLabels.size()))) {
@@ -1795,8 +2238,78 @@ void DrawVrCameraSettings() {
             "kart's whole orientation, banking included. The headset always adds free look "
             "on top.");
     }
+#if defined(MKW_PLATFORM_VISIONOS)
+    // The app follows it live (mkw_visionos_real_arms), turning the headset's
+    // upperLimbVisibility on or off.
+    if (ImGui::Checkbox("Show my real arms", &g_vrRealArms)) {
+        RuntimeConfigFile::SetVrRealArms(g_vrRealArms);
+        mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "The headset shows your own arms and hands over the race, and the item you hold stands "
+            "over your palm. The character body is not drawn then, so it never doubles your arms. "
+            "Off, your arms are hidden and the character body below draws them, or the VR hands do.");
+    }
+    const bool realArmsShown = g_vrRealArms;
+#else
+    constexpr bool realArmsShown = false;
+#endif
+    // The character body belongs to the cockpit seat, like the steering wheel.
+    const bool cockpitSeat = g_vrFirstPersonSeat == 0;
+    ImGui::BeginDisabled(!cockpitSeat || realArmsShown);
+    if (ImGui::Checkbox("Character body (by heurazy)", &g_vrBodyIk)) {
+        RuntimeConfigFile::SetVrBodyIk(g_vrBodyIk);
+        mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "In the cockpit seat, your own character is drawn around you: its body sits in the "
+            "seat, its arms follow the controllers and its head is hidden, so it never blocks the "
+            "view. Its hands replace the VR gloves; the item you hold is still shown. Not while "
+            "you are a Bullet Bill. Miis and unknown characters keep the driver hiding below and "
+            "the gloves; King Boo shows only his hands. Character body IK by heurazy.");
+    }
+    ImGui::BeginDisabled(!g_vrBodyIk);
+    if (ImGui::Checkbox("Character hands only", &g_vrBodyIkHandsOnly)) {
+        RuntimeConfigFile::SetVrBodyIkHandsOnly(g_vrBodyIkHandsOnly);
+        mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip(
+            "Hides the character's body and arms and keeps only its own hands, following the "
+            "controllers.");
+    }
+    // The palm profiles were recorded on another runtime's controller grip.
+    static constexpr std::array<const char*, 2> kHandRollLabels{"Character hand rotation (left)",
+                                                                "Character hand rotation (right)"};
+    for (size_t hand = 0; hand < kHandRollLabels.size(); ++hand) {
+        if (ImGui::SliderFloat(kHandRollLabels[hand], &g_vrBodyIkHandRoll[hand], RuntimeConfigFile::kVrBodyIkHandRollMin,
+                               RuntimeConfigFile::kVrBodyIkHandRollMax, "%.0f deg")) {
+            RuntimeConfigFile::SetVrBodyIkHandRoll(hand, g_vrBodyIkHandRoll[hand]);
+            mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Turns the character's hand about your forearm until it sits as you hold "
+                              "the controller, or as your tracked hand is: higher turns it "
+                              "counter-clockwise as you look along your arm. Default 90 deg on the "
+                              "left, -90 on the right.");
+        }
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
     // Two presentations of one setting: which models go, or none at all.
     // Ticking either replaces the other, and unticking both shows everything.
+    // In the cockpit the character body takes the driver over instead.
+    const bool bodyReplacesHiding = g_vrBodyIk && cockpitSeat && !realArmsShown;
+    const auto hidingTooltip = [bodyReplacesHiding](const char* text) {
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("%s", bodyReplacesHiding
+                                        ? "The character body replaces this in the cockpit seat. Miis "
+                                          "and unknown characters, which it does not draw, still use it."
+                                        : text);
+        }
+    };
     const auto applyHiding = [](bool enabled, int model) {
         g_vrFirstPersonHideDriver = enabled;
         if (enabled) {
@@ -1808,33 +2321,34 @@ void DrawVrCameraSettings() {
     };
     bool hideDriver = g_vrFirstPersonHideDriver && g_vrFirstPersonHiddenModel >= 0;
     bool hideDriverAndKart = g_vrFirstPersonHideDriver && g_vrFirstPersonHiddenModel < 0;
+    ImGui::BeginDisabled(bodyReplacesHiding);
     if (ImGui::Checkbox("Hide driver", &hideDriver)) {
         applyHiding(hideDriver, RuntimeConfigFile::kVrFirstPersonHiddenModelDefault);
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(
-            "Removes your character and leaves the kart around you. Their head would "
-            "otherwise be where your eyes are. Other racers are unaffected.");
-    }
+    hidingTooltip("Removes your character and leaves the kart around you. Their head would "
+                  "otherwise be where your eyes are. Other racers are unaffected.");
     if (ImGui::Checkbox("Hide driver and kart", &hideDriverAndKart)) {
         applyHiding(hideDriverAndKart, -1);
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Removes the vehicle as well, leaving nothing of your own kart.");
-    }
+    hidingTooltip("Removes the vehicle as well, leaving nothing of your own kart.");
+    ImGui::EndDisabled();
     DrawVrSteeringWheelSettings();
     ImGui::Separator();
-    ImGui::Text("Object culling");
-    if (ImGui::Checkbox("Hide what the game camera cannot see", &g_vrObjectCulling)) {
+    constexpr std::array<const char*, 2> kObjectCullingLabels{"Enabled", "Disabled"};
+    int objectCulling = g_vrObjectCulling ? 0 : 1;
+    if (ImGui::Combo("Object culling", &objectCulling, kObjectCullingLabels.data(),
+                     static_cast<int>(kObjectCullingLabels.size()))) {
+        g_vrObjectCulling = objectCulling == 0;
         RuntimeConfigFile::SetVrObjectCulling(g_vrObjectCulling);
         mkw::vr::MkwVRObjectCullingApplyConfiguredSettings();
     }
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip(
-            "The game's own culling: karts, characters and course objects outside its chase "
-            "camera's view are not drawn, so a head turn or a look over the shoulder finds them "
-            "missing. Off draws them anyway, at some GPU cost, and is the PC's default. The draw "
-            "distance is unchanged, and the Flat screen race view always keeps the game's culling.");
+            "Enabled keeps the game's own culling: karts, characters and course objects outside "
+            "its chase camera's view are not drawn, so a head turn or a look over the shoulder "
+            "finds them missing. Disabled draws them anyway, at some GPU cost, and is the PC's "
+            "default. The draw distance is unchanged, and the Flat screen race view always keeps "
+            "the game's culling. Applies immediately.");
     }
     ImGui::Separator();
     if (ImGui::Button("Reset first-person defaults")) {
@@ -1844,8 +2358,9 @@ void DrawVrCameraSettings() {
         g_vrNativeSteeringWheel = RuntimeConfigFile::kVrNativeSteeringWheelDefault;
         g_vrPlaceholderSteeringWheel = RuntimeConfigFile::kVrPlaceholderSteeringWheelDefault;
         g_vrHandSteering = RuntimeConfigFile::kVrHandSteeringDefault;
-        g_vrCockpitItemHand = 0;
+        g_vrCockpitItemHand = VrCockpitItemHandIndex(RuntimeConfigFile::kVrCockpitItemHandDefault);
         g_vrCockpitItemThrow = RuntimeConfigFile::kVrCockpitItemThrowDefault;
+        g_vrCockpitItemSize = RuntimeConfigFile::kVrCockpitItemSizeDefault;
         RuntimeConfigFile::SetVrFirstPersonSeat(RuntimeConfigFile::kVrFirstPersonSeatDefault);
         RuntimeConfigFile::SetVrCockpitUnitsPerMeter(g_vrCockpitUnitsPerMeter);
         RuntimeConfigFile::SetVrSteeringWheel(g_vrSteeringWheel);
@@ -1854,7 +2369,8 @@ void DrawVrCameraSettings() {
         RuntimeConfigFile::SetVrHandSteering(g_vrHandSteering);
         RuntimeConfigFile::SetVrCockpitItemHand(RuntimeConfigFile::kVrCockpitItemHandDefault);
         RuntimeConfigFile::SetVrCockpitItemThrow(g_vrCockpitItemThrow);
-#if defined(MKW_VR_STANDALONE)
+        RuntimeConfigFile::SetVrCockpitItemSize(g_vrCockpitItemSize);
+#if defined(MKW_VR_STANDALONE) || defined(MKW_PLATFORM_VISIONOS)
         g_vrHandTracking = RuntimeConfigFile::kVrHandTrackingDefault;
         RuntimeConfigFile::SetVrHandTracking(g_vrHandTracking);
 #endif
@@ -1874,23 +2390,44 @@ void DrawVrCameraSettings() {
         RuntimeConfigFile::SetVrFirstPersonHeadRightMeters(g_vrFirstPersonHeadRight);
         RuntimeConfigFile::SetVrFirstPersonHideDriver(g_vrFirstPersonHideDriver);
         RuntimeConfigFile::SetVrFirstPersonHiddenModel(g_vrFirstPersonHiddenModel);
+        g_vrBodyIk = RuntimeConfigFile::kVrBodyIkDefault;
+        g_vrBodyIkHandsOnly = RuntimeConfigFile::kVrBodyIkHandsOnlyDefault;
+        g_vrBulletBillCamera = VrBulletBillCameraIndex(RuntimeConfigFile::kVrBulletBillCameraDefault);
+        RuntimeConfigFile::SetVrBodyIk(g_vrBodyIk);
+        RuntimeConfigFile::SetVrBodyIkHandsOnly(g_vrBodyIkHandsOnly);
+        for (size_t hand = 0; hand < g_vrBodyIkHandRoll.size(); ++hand) {
+            g_vrBodyIkHandRoll[hand] = RuntimeConfigFile::VrBodyIkHandRollDefault(hand);
+            RuntimeConfigFile::SetVrBodyIkHandRoll(hand, g_vrBodyIkHandRoll[hand]);
+        }
+        RuntimeConfigFile::SetVrBulletBillCamera(RuntimeConfigFile::kVrBulletBillCameraDefault);
         mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
         ApplyVrHudVirtualScreen();
     }
     ImGui::EndDisabled();
 }
 
-// The right-thumbstick click: flips the first-person camera exactly as its
-// checkbox does, so it does nothing in Flat Screen mode either (it does in the
-// immersive window, which is still the stereo race view). Game thread.
+// The right-thumbstick click: switches the race in progress between the game's
+// camera and first person, as the "This race" choice does, never saving it; the
+// next race starts on the default camera. It does nothing in Flat Screen mode
+// (it does in the immersive window, which is still the stereo race view), and
+// is refused outside races and during the intro, with one log line per click.
+// Game thread.
 void ToggleFirstPersonCamera() {
     if (g_vrFlatScreen) {
         return;
     }
-    g_vrFirstPerson = !g_vrFirstPerson;
-    RuntimeConfigFile::SetVrFirstPerson(g_vrFirstPerson);
-    mkw::vr::MkwVRFirstPersonApplyConfiguredSettings();
-    RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] first-person camera " << (g_vrFirstPerson ? "on" : "off")
+    // From the player's choice, not what is shown: a game-camera Bullet Bill
+    // shows the game's camera over a first-person choice.
+    const mkw::vr::CameraMode mode = mkw::vr::NextCameraMode(mkw::vr::MkwVRSelectedCameraMode());
+    if (!mkw::vr::MkwVRSetCameraMode(mode)) {
+        RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] right thumbstick click ignored: "
+                               << (!mkw::vr::MkwVRInRace()        ? "not in a race"
+                                   : mkw::vr::MkwVRRaceIntroActive() ? "the race intro is not over"
+                                                                     : "no single local racer to sit in")
+                               << std::endl;
+        return;
+    }
+    RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] this race's camera: " << CameraModeLogName(mode)
                            << " (right thumbstick click)" << std::endl;
 }
 
@@ -2096,10 +2633,12 @@ void DrawDiagnosticsSettings() {
 }
 
 bool g_updatePromptOpen = false;
+ImGuiContext* g_updatePromptContext = nullptr;
 std::string g_updateError;
 
 void DrawUpdatePrompt() {
     constexpr const char* kTitle = "Update";
+    if (!PromptBelongsHere(g_updatePromptOpen, g_updatePromptContext)) return;
     if (g_updatePromptOpen && !ImGui::IsPopupOpen(kTitle)) ImGui::OpenPopup(kTitle);
     if (!ImGui::BeginPopupModal(kTitle, &g_updatePromptOpen, ImGuiWindowFlags_AlwaysAutoResize)) return;
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + Scaled(380.0f));
@@ -2167,7 +2706,7 @@ void DrawUpdateSettings() {
         return;
     }
     if (status.restartNeeded && status.state != update_check::State::Updating) {
-        if (ImGui::Button("Quit")) g_exitPromptOpen = true;
+        if (ImGui::Button("Quit")) OpenExitPrompt();
         ImGui::SameLine();
     }
     ImGui::BeginDisabled(busy);
@@ -2185,6 +2724,7 @@ void DrawUpdateSettings() {
         if (ImGui::Button("Update now")) {
             g_updateError.clear();
             g_updatePromptOpen = true;
+            g_updatePromptContext = ImGui::GetCurrentContext();
         }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Builds the update here on the Frame, in the background. The game\n"
@@ -2287,14 +2827,46 @@ void DrawStartupScreen() {
         const float startY = std::max(0.0f, (viewport->Size.y - titleSize.y) * 0.5f);
         ImGui::SetCursorPos(ImVec2(titleX, startY));
         ImGui::TextUnformatted(kTitle);
+        float nextY = startY + titleSize.y + 12.0f;
+        if (g_bootShaderNotice && !g_bootShadersReady.load(std::memory_order_relaxed)) {
+            ImGui::SetWindowFontScale(0.9f);
+            char line[96];
+            std::snprintf(line, sizeof(line), "Compiling shaders, please hold on: %u remaining",
+                          aurora_get_queued_pipeline_count());
+            const float lineX = std::max(0.0f, (viewport->Size.x - ImGui::CalcTextSize(line).x) * 0.5f);
+            ImGui::SetCursorPos(ImVec2(lineX, startY + titleSize.y * 1.8f));
+            ImGui::TextUnformatted(line);
+            nextY = ImGui::GetCursorPosY() + 4.0f;
+        }
+        constexpr const char* kHint = "Press F10 to open settings";
+        ImGui::SetWindowFontScale(0.8f);
+        const ImVec2 hintSize = ImGui::CalcTextSize(kHint);
+        ImGui::SetCursorPos(ImVec2(std::max(0.0f, (viewport->Size.x - hintSize.x) * 0.5f), nextY));
+        ImGui::TextUnformatted(kHint);
     }
     ImGui::End();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
 }
 
+void UpdateBootShaderState() {
+    if (g_bootShadersReady.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const auto now = Clock::now();
+    if (g_bootShaderWaitStart == Clock::time_point{}) {
+        g_bootShaderWaitStart = now;
+    }
+    const uint32_t queued = aurora_get_queued_pipeline_count();
+    g_bootShaderNotice |= queued > kBootShaderNoticeThreshold;
+    if (queued == 0 || now - g_bootShaderWaitStart > kBootShaderWaitLimit) {
+        g_bootShadersReady.store(true, std::memory_order_release);
+    }
+}
+
 void DrawExitPrompt() {
     constexpr const char* kTitle = "Exit";
+    if (!PromptBelongsHere(g_exitPromptOpen, g_exitPromptContext)) return;
     if (g_exitPromptOpen && !ImGui::IsPopupOpen(kTitle)) ImGui::OpenPopup(kTitle);
     if (!ImGui::BeginPopupModal(kTitle, &g_exitPromptOpen, ImGuiWindowFlags_AlwaysAutoResize)) return;
     ImGui::TextUnformatted("Quit the game?");
@@ -2335,15 +2907,20 @@ void DrawTopBar() {
     ImGui::GetBackgroundDrawList()->AddRectFilled(viewport->Pos,
         ImVec2(viewport->Pos.x + viewport->Size.x, viewport->Pos.y + viewport->Size.y),
         IM_COL32(0, 0, 0, 70));
+    constexpr float kHintMargin = 10.0f;
     ImGui::SetNextWindowPos(ImVec2(viewport->Pos.x + viewport->Size.x * 0.5f,
-                                 viewport->Pos.y + viewport->Size.y - 24.0f),
-                            ImGuiCond_Always, ImVec2(0.5f, 1.0f));
-    ImGui::SetNextWindowBgAlpha(0.85f);
+                                 viewport->Pos.y + ImGui::GetFrameHeight() + kHintMargin),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.55f);
     if (ImGui::Begin("Settings input hint", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
                      ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
                      ImGuiWindowFlags_NoFocusOnAppearing)) {
-        ImGui::TextUnformatted("Settings open - game controls disabled. Press F10 to return to the game.");
+        for (const char* line : {"Settings open - game controls disabled.",
+                                 "Press F10 to return to the game."}) {
+            ImGui::SetCursorPosX((ImGui::GetWindowWidth() - ImGui::CalcTextSize(line).x) * 0.5f);
+            ImGui::TextUnformatted(line);
+        }
     }
     ImGui::End();
     if (!ImGui::BeginMainMenuBar()) return;
@@ -2367,6 +2944,7 @@ void DrawTopBar() {
         ImGui::EndMenu();
     }
 
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0.0f, 0.0f), ImVec2(FLT_MAX, ImGui::GetMainViewport()->Size.y * 0.75f));
     if (ImGui::BeginMenu("Controller settings")) {
         DrawControllerSettings();
         // Nest capture under this menu so opening/closing the modal preserves
@@ -2384,6 +2962,12 @@ void DrawTopBar() {
     const std::string audioMenuLabel = audioLabel + "###AudioSettingsMenu";
     if (ImGui::BeginMenu(audioMenuLabel.c_str())) {
         DrawAudioSettings();
+        DrawRebindPrompt();
+        ImGui::EndMenu();
+    }
+
+    if (RuntimeProduct::IsRetroRewind() && ImGui::BeginMenu("Voice Chat")) {
+        VoiceChat::DrawSettings(&DrawVoiceHotkey);
         DrawRebindPrompt();
         ImGui::EndMenu();
     }
@@ -2407,9 +2991,21 @@ void DrawTopBar() {
         SetTopBarVisible(false);
     }
     if (ImGui::MenuItem("X")) {
-        g_exitPromptOpen = true;
+        OpenExitPrompt();
     }
     ImGui::EndMainMenuBar();
+}
+
+// Steam's desktop layout maps B to Escape on Valve controllers.
+bool ValveControllerConnected() {
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetJoysticks(&count);
+    bool found = false;
+    for (int i = 0; ids != nullptr && i < count && !found; ++i) {
+        found = SDL_GetJoystickVendorForID(ids[i]) == 0x28DE && SDL_GetJoystickProductForID(ids[i]) != 0x11FF;
+    }
+    SDL_free(ids);
+    return found;
 }
 
 bool IsToggleKey(const SDL_Event& event, SDL_Scancode code) {
@@ -2496,6 +3092,9 @@ struct VrSettingsPanel {
     ImGuiContext* context = nullptr;
     Clock::time_point lastFrame{};
     bool selectHeld = false;
+    // Quit game asks first, in place of the tabs; closing the panel answers no.
+    bool quitPromptOpen = false;
+    bool quitRequested = false;
 };
 VrSettingsPanel g_vrSettingsPanel;
 
@@ -2541,6 +3140,50 @@ ImGuiContext* CreateVrSettingsPanelContext() {
     return context;
 }
 
+// The panel is drawn on a guest fiber, where the Quest's ART aborts on anything that reaches Java,
+// and ExitForAuroraWindowClose releases the controllers through SDL. So the button only queues
+// SDL's quit event, the request the Quest system menu's Quit and a closed desktop window make:
+// Aurora turns it into AURORA_EXIT, which the event pump handles on a safe stack.
+void DrawVrQuitPrompt() {
+    VrSettingsPanel& panel = g_vrSettingsPanel;
+    constexpr const char* kQuestion = "Quit the game?";
+    constexpr const char* kNote = "Anything the game has not saved yet is lost.";
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float buttonWidth = 120.0f * mkw::vr::kSettingsPanelUiScale;
+    const float regionWidth = ImGui::GetContentRegionAvail().x;
+    const auto centreNext = [regionWidth](float width) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (regionWidth - width) * 0.5f));
+    };
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetContentRegionAvail().y * 0.3f));
+    centreNext(ImGui::CalcTextSize(kQuestion).x);
+    ImGui::TextUnformatted(kQuestion);
+    centreNext(ImGui::CalcTextSize(kNote).x);
+    ImGui::TextDisabled("%s", kNote);
+    ImGui::Spacing();
+    ImGui::Spacing();
+    if (panel.quitRequested) {
+        // Storing the pipeline caches on the way out can take a moment.
+        centreNext(ImGui::CalcTextSize("Quitting...").x);
+        ImGui::TextUnformatted("Quitting...");
+        return;
+    }
+    centreNext(buttonWidth * 2.0f + style.ItemSpacing.x);
+    if (ImGui::Button("Quit", ImVec2(buttonWidth, 0.0f))) {
+        SDL_Event quit{};
+        quit.type = SDL_EVENT_QUIT;
+        if (SDL_PushEvent(&quit)) {
+            RT_LOG(RT_TAG_RUNTIME) << "Quit requested from the headset settings panel\n";
+            panel.quitRequested = true;
+        } else {
+            RT_LOG(RT_TAG_RUNTIME) << "Could not queue the panel's quit request: " << SDL_GetError() << '\n';
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", ImVec2(buttonWidth, 0.0f))) {
+        panel.quitPromptOpen = false;
+    }
+}
+
 void DrawVrSettingsPanelWindow() {
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->Pos, ImGuiCond_Always);
@@ -2550,9 +3193,15 @@ void DrawVrSettingsPanelWindow() {
     if (ImGui::Begin("WiiCompiled settings", nullptr, kFlags)) {
         ImGui::TextUnformatted("WiiCompiled settings");
         const ImGuiStyle& style = ImGui::GetStyle();
+        const float quitWidth = ImGui::CalcTextSize("Quit game").x + style.FramePadding.x * 2.0f;
         const float recenterWidth = ImGui::CalcTextSize("Recenter view").x + style.FramePadding.x * 2.0f;
         const float closeWidth = ImGui::CalcTextSize("Close").x + style.FramePadding.x * 2.0f;
-        ImGui::SameLine(ImGui::GetContentRegionMax().x - recenterWidth - closeWidth - style.ItemSpacing.x);
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - quitWidth - recenterWidth - closeWidth -
+                        style.ItemSpacing.x * 2.0f);
+        if (ImGui::Button("Quit game")) {
+            g_vrSettingsPanel.quitPromptOpen = true;
+        }
+        ImGui::SameLine();
         if (ImGui::Button("Recenter view")) {
             mkw::vr::OpenXRRequestRecenter();
         }
@@ -2566,7 +3215,9 @@ void DrawVrSettingsPanelWindow() {
                                 ? "Click both thumbsticks or press Menu"
                                 : "Press left Y or Menu");
         ImGui::Separator();
-        if (ImGui::BeginTabBar("Settings")) {
+        if (g_vrSettingsPanel.quitPromptOpen) {
+            DrawVrQuitPrompt();
+        } else if (ImGui::BeginTabBar("Settings")) {
             const auto tab = [](const char* label, void (*draw)()) {
                 if (ImGui::BeginTabItem(label)) {
                     // Its own scrolling region, so the header stays in view.
@@ -2585,6 +3236,9 @@ void DrawVrSettingsPanelWindow() {
             });
             tab("Controllers", DrawControllerSettings);
             tab("Audio", DrawAudioSettings);
+            if (RuntimeProduct::IsRetroRewind()) {
+                tab("Voice", [] { VoiceChat::DrawSettings(nullptr); });
+            }
             tab("Diagnostics", DrawDiagnosticsSettings);
             if (update_check::Relevant(update_check::Current())) {
                 tab("Updates", DrawUpdateSettings);
@@ -2595,15 +3249,68 @@ void DrawVrSettingsPanelWindow() {
     ImGui::End();
 }
 
+// Voice chat's headset badge: who is talking, over immersive races only (menus and Flat Screen show
+// the desktop overlay already). Its own small context at the panel's pixel density, left middle of
+// the race's screen, clear of the item box (top left) and the lap and rank (right). Same draw data
+// rule as the panel below; hidden while the panel is open, which lists the same players.
+struct VoiceBadge {
+    ImGuiContext* context = nullptr;
+    bool shown = false;
+};
+VoiceBadge g_voiceBadge;
+constexpr float kVoiceBadgeWidthPixels = 480.0f;
+constexpr float kVoiceBadgeHeightPixels = 180.0f;
+constexpr float kVoiceBadgeWidthFraction =
+    mkw::vr::kSettingsPanelWidthFraction * kVoiceBadgeWidthPixels / mkw::vr::kSettingsPanelWidthPixels;
+
+void DrawVoiceHeadsetBadge() {
+    VoiceBadge& badge = g_voiceBadge;
+    const bool wanted = mkw::vr::OpenXRIsRunning() && !mkw::vr::OpenXRSettingsPanelOpen() &&
+                        mkw::vr::MkwVRPolicyGetSnapshot().presentation == mkw::vr::VRPresentationMode::ImmersiveRace &&
+                        VoiceChat::HeadsetBadgeWanted();
+    if (!wanted) {
+        if (badge.shown) {
+            aurora_imgui_set_stereo_badge(nullptr, 0.0f, 0.0f, 0.0f);
+            badge.shown = false;
+        }
+        return;
+    }
+    if (badge.context == nullptr) {
+        badge.context = CreateVrSettingsPanelContext();
+    }
+    ImGuiContext* const desktop = ImGui::GetCurrentContext();
+    ImGui::SetCurrentContext(badge.context);
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(kVoiceBadgeWidthPixels, kVoiceBadgeHeightPixels);
+    io.DeltaTime = 1.0f / 60.0f;
+    io.MouseDrawCursor = false;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    if (ImGui::Begin("##VoiceBadge", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing)) {
+        VoiceChat::DrawHeadsetBadge();
+    }
+    ImGui::End();
+    ImGui::Render();
+    ImDrawData* const drawData = ImGui::GetDrawData();
+    ImGui::SetCurrentContext(desktop);
+    aurora_imgui_set_stereo_badge(drawData, kVoiceBadgeWidthFraction, -1.0f, 0.0f);
+    badge.shown = true;
+}
+
 // Called once per presented frame after the desktop menus, with the frame
 // worker done: the draw data handed to Aurora must stay put until the next
 // frame is encoded, and only the next call here rebuilds it.
 void DrawVrSettingsPanel() {
+    VrSettingsPanel& panel = g_vrSettingsPanel;
     if (!mkw::vr::OpenXRIsRunning() || !mkw::vr::OpenXRSettingsPanelOpen()) {
+        panel.quitPromptOpen = false;
         aurora_imgui_set_stereo_overlay(nullptr, 0.0f);
         return;
     }
-    VrSettingsPanel& panel = g_vrSettingsPanel;
     if (panel.context == nullptr) {
         panel.context = CreateVrSettingsPanelContext();
     }
@@ -2634,10 +3341,19 @@ void DrawVrSettingsPanel() {
     }
     ImGui::NewFrame();
     DrawVrSettingsPanelWindow();
+    DrawExitPrompt();
+    DrawUpdatePrompt();
     ImGui::Render();
     ImDrawData* const drawData = ImGui::GetDrawData();
     ImGui::SetCurrentContext(desktop);
     aurora_imgui_set_stereo_overlay(drawData, mkw::vr::kSettingsPanelWidthFraction);
+}
+
+void ApplyInputBlockState() {
+    const bool blocked = controller_mapping_wizard::IsActive() || g_rebind.active ||
+                         g_exitPromptOpen || g_topBarVisible || StartupScreenVisible();
+    PADBlockInput(blocked);
+    InputBindings::SetInputBlocked(blocked);
 }
 } // namespace
 
@@ -2659,6 +3375,9 @@ void InitializeRuntimeSettings() noexcept {
     MusicAttenuation::SetVoicesVolume(static_cast<float>(g_voicesVolumePercent) / 100.0f);
     MusicAttenuation::SetEnabled(g_attenuateMusicWhenMediaPlays);
     RuntimeGameGraphicsOptions::SetDisabledPostProcessingPaths(g_disabledPostProcessingPaths);
+#if defined(__APPLE__)
+    aurora_set_metalfx_spatial(g_metalFxSpatialUpscaling);
+#endif
     const uint32_t targetFps = kFrameInterpolationTargetFps[static_cast<size_t>(g_frameInterpolationMode)];
     LimitResolutionForFrameRate();
     aurora_set_frame_interpolation_fps(targetFps);
@@ -2676,6 +3395,9 @@ void InitializeRuntimeSettings() noexcept {
     mkw::vr::diagnostics::SetEnabled(g_openxrDiagnosticsLogging);
     g_strapInputAccepted.store(false, std::memory_order_relaxed);
     g_startupDismissFrame.store(UINT64_MAX, std::memory_order_relaxed);
+    g_bootShadersReady.store(false, std::memory_order_relaxed);
+    g_bootShaderNotice = false;
+    g_bootShaderWaitStart = {};
     PADBlockInput(false);
     InputBindings::SetInputBlocked(false);
 }
@@ -2709,10 +3431,14 @@ void HandleEvents(const AuroraEvent* events) noexcept {
         }
         if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_F10)) {
             SetTopBarVisible(!g_topBarVisible);
+            ApplyInputBlockState();
         }
         if (!g_rebind.active && g_vrRecenterScancode != SDL_SCANCODE_UNKNOWN &&
             IsToggleKey(ev->sdl, g_vrRecenterScancode)) {
             mkw::vr::OpenXRRequestRecenter();
+        }
+        if (!g_rebind.active) {
+            VoiceChat::HandleEvent(ev->sdl);
         }
         if (!g_rebind.active && g_muteHotkey != PAD_KEY_INVALID &&
             IsToggleKey(ev->sdl, static_cast<SDL_Scancode>(g_muteHotkey))) {
@@ -2720,8 +3446,15 @@ void HandleEvents(const AuroraEvent* events) noexcept {
             AudioBackend::Instance().SetMuted(g_audioMuted);
             RuntimeConfigFile::SetAudioMuted(g_audioMuted);
         }
-        if (!g_rebind.active && !g_topBarVisible && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
-            g_exitPromptOpen = true;
+        if (!g_rebind.active && IsToggleKey(ev->sdl, SDL_SCANCODE_ESCAPE)) {
+            if (g_exitPromptOpen) {
+                g_exitPromptOpen = false;
+            } else if (g_topBarVisible) {
+                SetTopBarVisible(false);
+            } else if (!ValveControllerConnected()) {
+                OpenExitPrompt();
+            }
+            ApplyInputBlockState();
         }
         if (IsMouseActivity(ev->sdl)) {
             g_lastMouseActivity = Clock::now();
@@ -2791,24 +3524,25 @@ void Draw() noexcept {
     ApplyConfiguredMappings();
     PersistDisplayModeIfChanged();
     UpdateCursorAutoHide();
+    UpdateBootShaderState();
     if (!StartupScreenVisible()) {
         DrawShaderCompilationStatus();
     }
     DrawFpsOverlay();
+    VoiceChat::DrawOverlay();
     DrawTopBar();
     DrawExitPrompt();
     DrawUpdatePrompt();
     controller_mapping_wizard::Draw();
-    // The wizard captures raw presses; keep them out of the game.
-    const bool inputBlocked = controller_mapping_wizard::IsActive() || g_rebind.active;
-    PADBlockInput(inputBlocked);
-    InputBindings::SetInputBlocked(inputBlocked);
+    ApplyInputBlockState();
     DrawStartupScreen();
     DrawVrSettingsPanel();
+    DrawVoiceHeadsetBadge();
 }
 
 bool StartupScreenVisible() noexcept {
     return !g_strapInputAccepted.load(std::memory_order_acquire) ||
+           !g_bootShadersReady.load(std::memory_order_acquire) ||
            g_presentedFrame < g_startupDismissFrame.load(std::memory_order_relaxed);
 }
 

@@ -73,8 +73,8 @@ class FrameInstallerTests(unittest.TestCase):
     def test_unsigned_payload_stops_before_translation(self):
         build = SCRIPT.with_name('local-build.sh').read_text()
         block = build.split('if (( builds_retro && !skip_retro_wfc_payload )); then', 1)[1].split('\nfi', 1)[0]
-        setup = 'builds_retro=1; skip_retro_wfc_payload=0; retro_wfc_offline_dir="/payload folder"\n'
-        check = 'translator() { [[ "$1" == validate-retro-wfc-payload && "$2" == --directory && "$3" == "/payload folder" ]] || exit 99; return 23; }\n'
+        setup = 'mkw_project_pin() { echo RMCE01; }; project=x; builds_retro=1; skip_retro_wfc_payload=0; retro_wfc_offline_dir="/payload folder"\n'
+        check = 'translator() { [[ "$1" == validate-retro-wfc-payload && "$2" == --directory && "$3" == "/payload folder" && "$4 $5" == "--game-id RMCE01" ]] || exit 99; return 23; }\n'
         result = subprocess.run(['bash', '-e', '-c', setup + check + block + '\necho translated'], capture_output=True, text=True)
         self.assertEqual(23, result.returncode)
         self.assertNotIn('translated', result.stdout)

@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using WiiCompiled.Setup.Common;
 using WiiCompiled.Setup.Linux;
 using Xunit;
 
@@ -47,7 +48,7 @@ public sealed class LinuxDiscExtractionTests
             };
             using var cancellation = new CancellationTokenSource();
             if (mode == "cancelled") cancellation.CancelAfter(TimeSpan.FromMilliseconds(200));
-            var task = DiscTool.ValidateAndExtractAsync("disc.iso", manifest, assets, root, tool, new Reporter(), cancellation.Token);
+            var task = DiscTool.ValidateAndExtractAsync("disc.iso", [manifest], assets, root, tool, new Reporter(), cancellation.Token);
             if (mode == "valid")
             {
                 await task;
