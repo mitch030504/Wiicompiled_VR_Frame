@@ -19,7 +19,7 @@
 # set from Launcher/Prepare-Dependencies.ps1, which pins the same archives (Pins asserted there).
 
 set(MKW_ENABLE_VOICECHAT_DEFAULT OFF)
-if(MKW_PLATFORM_WINDOWS OR MKW_PLATFORM_ANDROID)
+if(MKW_PLATFORM_WINDOWS OR MKW_PLATFORM_ANDROID OR MKW_PLATFORM_LINUX)
     set(MKW_ENABLE_VOICECHAT_DEFAULT ON)
 endif()
 option(MKW_ENABLE_VOICECHAT "Build room voice chat (Opus + WebRTC data channels)" ${MKW_ENABLE_VOICECHAT_DEFAULT})
@@ -190,7 +190,8 @@ endblock()
 
 # --- miniaudio -----------------------------------------------------------------------------------
 # One implementation unit with only the backends this project uses: WASAPI on Windows, AAudio
-# (loaded at run time, so nothing is linked) with OpenSL ES as its fallback on Android.
+# (loaded at run time, so nothing is linked) with OpenSL ES as its fallback on Android, and
+# PulseAudio (which PipeWire serves too) with ALSA as its fallback on Linux, both loaded at run time.
 add_library(mkw_miniaudio STATIC "${MKW_VOICECHAT_DIR}/third_party/miniaudio_impl.c")
 target_include_directories(mkw_miniaudio SYSTEM PUBLIC "${mkw_miniaudio_SOURCE_DIR}")
 target_compile_definitions(mkw_miniaudio PUBLIC
@@ -202,6 +203,10 @@ if(MKW_PLATFORM_WINDOWS)
 elseif(MKW_PLATFORM_ANDROID)
     target_compile_definitions(mkw_miniaudio PUBLIC MA_ENABLE_AAUDIO MA_ENABLE_OPENSL)
     target_link_libraries(mkw_miniaudio PUBLIC OpenSLES)
+elseif(MKW_PLATFORM_LINUX)
+    find_package(Threads REQUIRED)
+    target_compile_definitions(mkw_miniaudio PUBLIC MA_ENABLE_PULSEAUDIO MA_ENABLE_ALSA)
+    target_link_libraries(mkw_miniaudio PUBLIC Threads::Threads ${CMAKE_DL_LIBS} m)
 endif()
 target_compile_options(mkw_miniaudio PRIVATE -w)
 set_target_properties(mkw_miniaudio PROPERTIES UNITY_BUILD OFF C_EXTENSIONS ON)

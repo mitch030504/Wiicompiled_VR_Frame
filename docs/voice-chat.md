@@ -1,6 +1,6 @@
 # Voice chat
 
-Room voice chat for Retro Rewind online play, on the PC and on the Quest. Everyone in the same
+Room voice chat for Retro Rewind online play, on the PC, the Quest and the Steam Frame. Everyone in the same
 Retro Rewind room who runs voice chat is connected automatically: no codes, no separate app. It
 speaks the protocol of [MKW-VoiceChat](https://github.com/zurasaaa/MKW-VoiceChat) (GPL-3.0, by
 zurasaaa), so players of both clients share the same voice rooms; its voice engine is ported from
@@ -63,8 +63,8 @@ only, where its rooms live. Turn it on in F10 > Voice Chat, or in the headset pa
 
 The engine is its own static library (`runtime/voicechat`, C++23, `cmake/VoiceChat.cmake`) behind
 the C++17 facade `runtime/include/voicechat/voice_api.h`; the runtime glue is
-`runtime/src/voice_chat.cpp`. With `MKW_ENABLE_VOICECHAT=OFF` (the default outside Windows and
-Android) the facade is a stub and the menu says the build has no voice chat.
+`runtime/src/voice_chat.cpp`. With `MKW_ENABLE_VOICECHAT=OFF` (the default on Apple
+platforms) the facade is a stub and the menu says the build has no voice chat.
 
 ### Positional voices
 
@@ -111,6 +111,10 @@ while the panel is open (the Voice tab lists the same players).
   certificate on Windows (an upstream limitation, MKW-VoiceChat included): the connection is
   encrypted but not authenticated, and an attacker on the network path could intercept signaling.
   The voice itself is end-to-end DTLS between peers.
+- **Linux and Steam Frame.** miniaudio on PulseAudio, which PipeWire serves on SteamOS, with ALSA as
+  the fallback; both are loaded at run time. TLS checks the signaling server against the
+  `cacert.pem` beside the executable. Nothing here cancels echo from the headset's speakers: use
+  voice activation, push to talk or headphones if others hear the game through your microphone.
 - **Quest.** AAudio. The microphone is a runtime permission (`RECORD_AUDIO`): the launcher asks
   when voice chat is turned on in its Settings > Voice, or at Play if it is enabled without the
   permission, since the game's process runs in VR where no prompt can show. Refused, the game still hears the room. Capture uses the voice-communication preset so
