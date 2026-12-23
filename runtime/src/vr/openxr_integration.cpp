@@ -29,6 +29,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -437,6 +438,15 @@ public:
         if (!BackendMatchesConfiguredGraphicsApi(aurora_config)) {
             return OpenXRStartupResult::Unavailable;
         }
+#if defined(MKW_HEADSET_STEAM_FRAME) && !defined(__ANDROID__)
+        // Without foveation, which needs tiles, the Frame's Mesa driver draws straight to memory
+        // instead of choosing between that and tiles pass by pass: the eyes then take the same time
+        // every frame (OPENXR.md, "Steam Frame performance"). Read by the driver when the runtime
+        // creates its Vulkan instance; the player's own TU_DEBUG wins.
+        if (RuntimeConfigFile::VrFoveation() == "off") {
+            setenv("TU_DEBUG", "sysmem", 0);
+        }
+#endif
 
         logger_ = [](OpenXRLogLevel level, std::string_view message) {
             const char* name = level == OpenXRLogLevel::Error ? "error" :
