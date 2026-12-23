@@ -1979,6 +1979,7 @@ void DrawVrSettings() {
         }
     }
 
+#if !defined(MKW_HEADSET_STEAM_FRAME) || defined(__ANDROID__) // nothing presents the window on the Frame
     ImGui::Separator();
     if (ImGui::Combo("Desktop view", &g_vrMirrorView, kVrMirrorViewLabels.data(),
                      static_cast<int>(kVrMirrorViewLabels.size()))) {
@@ -1992,6 +1993,7 @@ void DrawVrSettings() {
             "and None leaves the window black. Menus reach the headset as a screen showing this "
             "same desktop image, so the eye choices only differ from Normal during a race.");
     }
+#endif
 
     ImGui::Separator();
     if (ImGui::Button("Recenter view")) {
