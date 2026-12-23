@@ -444,6 +444,11 @@ Copying under a new name and moving it into place works even while the game is o
   fragment density map centred on it, snapped to cells of about 3 degrees
   (`aurora-main/lib/gfx/foveation.hpp`), keeping up to 128 per eye. Each map has its own memory
   block, since sharing blocks crashed the game when a race restarted.
+- **Both eyes in one pass.** With `[vr] multiview` (on by default) a race frame is recorded once and
+  drawn into both eyes together.
+- **Eyes shown only when finished.** Each eye goes to SteamVR once the GPU has completed it, checked
+  with a fence; before, it was handed over as soon as the work was queued. The game starts on the
+  next frame meanwhile.
 - **120 Hz.** `[vr] refresh_rate` (120 on the Frame by default, `0` keeps the headset's own) is
   requested through `XR_FB_display_refresh_rate`. SteamVR only offers the rate set in its own
   settings.

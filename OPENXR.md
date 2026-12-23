@@ -1447,6 +1447,32 @@ GPU line then shows one `eyes` figure instead of `eyeL` and `eyeR`. In that pass
 its pair of eye uniforms, indexed by the view; a draw the eyes keep on its recorded transforms, such as
 the dynamic shadows' tint quad, binds two copies of the uniform it recorded with.
 
+### Steam Frame performance
+
+What the native Steam Frame build does with the headset's hardware, and what was measured on it on
+2026-12-23: a CPU-driven race (`--race-cpu`), headset not worn, 120 Hz, about 40 seconds per run
+after the first 15. "Even" is the share of game frames shown for exactly two refreshes.
+
+- **Finished eyes only.** `XR_KHR_vulkan_enable2` lets the eyes be copied on Dawn's own queue, but
+  SteamVR shows an image as soon as it is released, finished or not. The bridge
+  (`vulkan_win32_interop.cpp`) therefore signals a fence with each copy, and the pacing thread
+  releases an eye image only after it. Before, images were released about 7 ms early.
+- **Overlapped frames.** The game starts on the next frame while the GPU finishes the last one.
+- **Fast cores.** SteamOS gives user programs cores 0 to 4, which head tracking also uses.
+  `UseFastCores` in `runtime/src/main.cpp` moves the game to 5 to 7: 74 % even became 99 %.
+- **Clock lock.** See `repeat_frames` above and `runtime/include/vr/retrace_phase_lock.h`.
+- **Both eyes in one pass.** `[vr] multiview`. Captured pictures of both eyes look the same as with
+  separate passes; the GPU time is about the same.
+- **Direct drawing with foveation off.** Mesa's Turnip driver chooses between tiles and drawing
+  straight to memory for each render pass. With `foveation = "off"` the game sets
+  `TU_DEBUG=sysmem` before the runtime creates its Vulkan instance, so it always draws directly.
+  Foveation needs tiles and keeps them. The choice is made at launch: restart after switching
+  foveation on or off. A `TU_DEBUG` set in the game's launch options wins.
+- **Closing from SteamVR** ends the game normally. A session lost to a SteamVR restart is not
+  rebuilt: SteamVR closes its games when it shuts down.
+
+To trace a run, see "Eye trace" under [Diagnostics](#diagnostics).
+
 ### On the Vision Pro
 
 visionOS foveates by itself, with the wearer's gaze: with `foveation` on, the app asks

@@ -770,7 +770,7 @@ inline void EnsureConfigFile() {
               "# Off, they cross to a second device through shared buffers, the\n"
               "# older path. Read at launch; nothing elsewhere.\n"
               "# direct_presentation = true\n"
-              "# On the Quest, both eyes of a race frame are drawn in one render pass\n"
+              "# On the Quest and Steam Frame, a race draws both eyes in one render pass\n"
               "# (Vulkan multiview) instead of one after the other. Changeable live.\n"
               "# multiview = true\n"
               "# The camera each race starts with once its intro is over: true puts\n"
