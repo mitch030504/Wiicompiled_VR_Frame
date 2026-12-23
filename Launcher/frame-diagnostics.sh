@@ -230,7 +230,8 @@ done
     echo
     ls -la "$data_dir" 2>&1
 } >"$root/game/install.txt"
-grab "$game_dir/build-fingerprint.json" "$root/game/build-fingerprint.json"
+grab "$game_dir/local-build.json" "$root/game/local-build.json"
+grab "$game_dir/.release-tag" "$root/game/release-tag.txt"
 grab "$data_dir/Config.toml" "$root/game/Config.toml"
 grab "$data_dir/gamecontrollerdb.txt" "$root/game/gamecontrollerdb.txt"
 grab_tail "$data_dir/wii_accel_trace.csv" "$root/game/wii_accel_trace.csv"
@@ -245,7 +246,7 @@ dvd_root=$(sed -n 's/^[[:space:]]*dvd_root[[:space:]]*=[[:space:]]*"\(.*\)".*/\1
             for f in sys/boot.bin sys/main.dol files/rel/StaticR.rel; do
                 [[ -f "$dvd_root/$f" ]] && echo "$f: present" || echo "$f: MISSING"
             done
-            [[ -f "$dvd_root/sys/boot.bin" ]] && echo "game ID: $(head -c 6 "$dvd_root/sys/boot.bin" | tr -dc 'A-Z0-9') (RMCP01 expected)"
+            [[ -f "$dvd_root/sys/boot.bin" ]] && echo "game ID: $(head -c 6 "$dvd_root/sys/boot.bin" | tr -dc 'A-Z0-9') (RMCP01, RMCE01 or RMCJ01 expected)"
             echo "size: $(du -sh "$dvd_root" 2>/dev/null | cut -f1)"
             findmnt -T "$dvd_root" 2>&1
         else
@@ -321,8 +322,8 @@ newest=${run_dirs[0]:-}
         console=$newest/console.log
         echo "newest run: ${newest##*/} ($(stat -c %y "$newest" 2>/dev/null | cut -d. -f1))"
         version=$(head -n 1 "$console" 2>/dev/null | sed 's/^\[runtime\] //')
-        # Builds without a build-fingerprint.json beside the executable log no version; its date
-        # still tells builds apart.
+        # A game built from a source tree has no release and logs no version; its date still tells
+        # builds apart.
         [[ "$version" == *"version unknown"* && -f "$game_dir/WiiCompiled" ]] &&
             version="$version (executable built $(stat -c %y "$game_dir/WiiCompiled" | cut -d. -f1))"
         echo "version: $version"

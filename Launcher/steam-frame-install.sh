@@ -16,9 +16,10 @@
 # hours there, mostly compiling Dawn, and later ones reuse it.
 #
 # Options:
-#   --disc PATH       your clean PAL RMCP01 disc: an ISO, WBFS or RVZ image (or WIA, CISO, GCZ, NFS,
-#                     TGC), a .zip or .7z holding one, or an extracted disc folder holding sys/ and
-#                     files/. Needed for the first build only.
+#   --disc PATH       your clean disc, European (RMCP01), American (RMCE01) or Japanese (RMCJ01): an
+#                     ISO, WBFS or RVZ image (or WIA, CISO, GCZ, NFS, TGC), a .zip or .7z holding one,
+#                     or an extracted disc folder holding sys/ and files/. Needed for the first build
+#                     only.
 #   --frame HOST      where to install: an SSH destination (steamos@<frame-ip>, or an ~/.ssh/config
 #                     host such as Frame Control's "frame"), or "local" when running on the Frame.
 #                     Without it the game is only built.
@@ -48,7 +49,7 @@
 # for a new release, and its Update button runs this script with --update in the background,
 # through a systemd user service this script sets up. The tab shows the update's progress while the
 # game stays open, and a game closed meanwhile is opened again when the update is done.
-set -euo pipefail
+set -Eeuo pipefail
 
 # Everything is in main, so bash has read the whole script before running any of it: when it comes
 # through curl | bash, a step that reads stdin cannot eat the rest. (Not indented, for the heredocs.)
@@ -77,6 +78,8 @@ fail() {
     finish_failed "${1%%$'\n'*}"
 }
 on_error() {
+    # set -E runs this in subshells too; only the script itself reports.
+    (( BASH_SUBSHELL == 0 )) || exit 1
     printf '\nsteam-frame-install.sh: stopped by a failed step (line %s); the output above says why.\n' "$1" >&2
     finish_failed "a step failed (line $1)"
 }
@@ -135,6 +138,10 @@ retro_pack=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --disc|--frame|--work-dir|--release|--source|--jobs|--frame-disc|--retro-rewind-pack)
+            [[ $# -ge 2 && -n "$2" ]] || fail "$1 needs a value (see --help)" ;;
+    esac
+    case "$1" in
         --disc) disc=$2; shift 2 ;;
         --frame) frame=$2; shift 2 ;;
         --work-dir) work_dir=$2; shift 2 ;;
@@ -146,6 +153,13 @@ while [[ $# -gt 0 ]]; do
         --retro-rewind-pack) retro_rewind=1; retro_pack=$2; shift 2 ;;
         --update) mode=update; shift ;;
         --check) mode=check; shift ;;
+        --report-stopped)
+            # From the update service, once the update is over: one that was killed (out of memory,
+            # say) left its status at "running".
+            if ! grep -qE '^(available|uptodate|done|failed)' "${WIICOMPILED_UPDATE_STATUS:-/dev/null}" 2>/dev/null; then
+                status failed "The update was stopped before it finished"
+            fi
+            exit 0 ;;
         -h|--help)
             if [[ -n "$script_dir" ]]; then usage; else echo "See the comment at the top of the script."; fi
             exit 0 ;;
@@ -184,6 +198,11 @@ if [[ "$mode" != install && -f "$work_dir/install.conf" ]]; then
     jobs_given=$jobs
     source_given=$source_dir
 fi
+# Absolute, because they are saved for a later --update and mounted into containers.
+if [[ -n "$disc" ]]; then disc=$(realpath -e -- "$disc") || fail "no disc at the path given with --disc"; fi
+if [[ -n "$retro_pack" ]]; then
+    retro_pack=$(realpath -e -- "$retro_pack") || fail "no Retro Rewind pack at the path given with --retro-rewind-pack"
+fi
 frame_files() {
     python3 - "$@" <<'FRAME_FILES_PY'
 import filecmp
@@ -213,7 +232,8 @@ def atomic_write(path, text):
 def set_path(key, value):
     if key not in ('dvd_root', 'retro_rewind_root'):
         raise ValueError('Unknown runtime path key')
-    config = Path.home() / '.local/share/WiiCompiled/Config.toml'
+    data = os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share'
+    config = Path(data) / 'WiiCompiled/Config.toml'
     value = os.path.expanduser(value)
     if not os.path.isabs(value):
         value = str(Path.home() / value)
@@ -281,7 +301,7 @@ save_settings() {
 frame=$frame
 frame_disc=$frame_disc
 jobs=$jobs_given
-source=$source_given
+source=${source_given:+$source_dir}
 retro_rewind=$retro_rewind
 retro_rewind_pack=$retro_pack
 EOF
@@ -312,8 +332,9 @@ EOF
 frame_game_dir="devkit-game/$game_id"
 
 newest_release() {
-    curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" |
-        sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1
+    # Only frame-* tags are releases of the Frame build.
+    curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=30" |
+        sed -n 's/.*"tag_name": *"\(frame-[^"]*\)".*/\1/p' | sed -n 1p
 }
 
 # Retro Rewind's own versioning, as its update server publishes it.
@@ -366,7 +387,10 @@ if [[ "$mode" != install ]]; then
     if (( retro_rewind )) && [[ -z "$retro_pack" ]]; then
         rr_published=$(rr_published_version) ||
             fail "could not reach Retro Rewind's update server (${rr_server})"
-        rr_installed=$(read_on_frame "$(frame_pack_path_for "$frame_disc")/version.txt")
+        # The version the installed game was built from; installs before frame-beta-5 only have the pack's.
+        rr_installed=$(read_on_frame "devkit-game/RetroRewind/.pack-version")
+        [[ -n "$rr_installed" ]] ||
+            rr_installed=$(read_on_frame "$(frame_pack_path_for "$frame_disc")/version.txt")
         if ! rr_version_ok "$rr_installed"; then
             reasons+=("the Frame does not say which Retro Rewind pack it has")
         elif rr_newer "$rr_published" "$rr_installed"; then
@@ -397,6 +421,12 @@ case "$host_arch" in
     *) fail "this machine is $host_arch; the build needs an x86_64 or ARM64 Linux machine" ;;
 esac
 [[ "$(uname -s)" == Linux ]] || fail "run this on Linux (the build uses a Linux container)"
+
+# Asked before the build, which can take hours.
+if [[ -n "$frame" ]]; then
+    on_frame <<<'true' || fail "cannot reach $frame over SSH. Turn on Developer Mode and set a user password on the
+    Frame (Steam Settings > System), then check the address."
+fi
 
 # ---------------------------------------------------------------------------------------------
 say "Checking the container runtime"
@@ -456,8 +486,7 @@ if [[ -n "$source_dir" ]]; then
     say "Building the source in $source_dir"
 else
     if [[ -z "$release" ]]; then
-        release=$(curl -fsSL "https://api.github.com/repos/$repo/releases?per_page=1" |
-            sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+        release=$(newest_release) || true
         [[ -n "$release" ]] || fail "could not find the newest release on github.com/$repo (try --release TAG)"
     fi
     source_dir="$work_dir/source"
@@ -486,22 +515,28 @@ fi
 
 # ---------------------------------------------------------------------------------------------
 # The disc: the two files the translation reads, and the extracted disc the game reads at run time.
-check_disc_id() {
-    # Fails unless the extracted disc in $1 is the release the translation is made for.
-    local id
-    if [[ ! -f "$1/sys/boot.bin" ]]; then
-        note "could not check the disc's game ID: $1/sys/boot.bin is missing"
-        return 0
+# shellcheck source=Launcher/build-cache.sh
+. "$source_dir/Launcher/build-cache.sh"
+declare -F mkw_resolve_project >/dev/null ||
+    fail "this script is newer than the release it was asked to build; use the script from that release"
+
+check_disc() {
+    # Fails unless the extracted disc in $1 is a clean copy of a release there is a translation for,
+    # and leaves its main.dol and StaticR.rel in Assets/ and its project file in $project.
+    local id="" why
+    if [[ -f "$1/sys/boot.bin" ]]; then id=$(head -c 6 "$1/sys/boot.bin" | tr -dc 'A-Z0-9'); fi
+    mkdir -p "$source_dir/Assets"
+    if [[ -n "$id" ]] && ! mkw_project_for_game "$source_dir" "$id" >/dev/null; then
+        why="this disc's game ID is $id. The supported ones are Mario Kart Wii's European (RMCP01), American
+    (RMCE01) and Japanese (RMCJ01) discs."
+    else
+        cp "$1/sys/main.dol" "$1/files/rel/StaticR.rel" "$source_dir/Assets/"
+        project=$(mkw_resolve_project "$source_dir" "$source_dir/Assets") && return 0
+        why="this is not a clean copy of the disc: its game code was changed (a mod or a patched image?)"
     fi
-    id=$(head -c 6 "$1/sys/boot.bin" | tr -dc 'A-Z0-9')
-    [[ "$id" == RMCP01 ]] && return 0
-    # An extraction of the wrong disc is not kept, so the next run extracts the one it is given.
-    [[ "$1" == "$work_dir/disc" ]] && rm -rf "$1"
-    case "$id" in
-        RMC?01) fail "this is the $id release of Mario Kart Wii. The translation is made for the PAL
-    release, RMCP01; other regions' code differs and is not supported." ;;
-        *) fail "this disc's game ID is ${id:-unreadable}, not Mario Kart Wii PAL (RMCP01)" ;;
-    esac
+    # Only what this run extracted is removed, never a folder that was there before.
+    [[ "$1" != "$work_dir/disc.partial" ]] || rm -rf "$1"
+    fail "$why"
 }
 
 get_nodtool() {
@@ -509,6 +544,10 @@ get_nodtool() {
     if [[ ! -x "$nodtool" ]]; then
         curl -fL --progress-bar -o "$nodtool.partial" \
             "https://github.com/encounter/nod/releases/download/$nodtool_version/nodtool-linux-$host_arch"
+        local sha=f853b83268b9542faf0d28815bc3a23c090ae28ebf397e46f99cbb08122c8307
+        [[ "$host_arch" == aarch64 ]] && sha=b0d94617ed2393334845669cc1f74f1e4fce0d6acb24e8be28c479689a1b907b
+        [[ "$(mkw_sha256 "$nodtool.partial")" == "$sha" ]] ||
+            fail "the downloaded nodtool does not match its checksum; run the script again"
         chmod +x "$nodtool.partial"
         mv "$nodtool.partial" "$nodtool"
     fi
@@ -555,14 +594,14 @@ unpack_archive() {
 }
 
 find_disc_image() {
-    # Prints the disc image nodtool reads under $1, largest first, preferring Mario Kart Wii PAL;
-    # another disc is printed if there is no RMCP01, so the ID check names what it is.
+    # Prints the disc image nodtool reads under $1, largest first, preferring a supported Mario Kart
+    # Wii; another disc is printed if there is none, so the ID check names what it is.
     local file id first=""
     while IFS= read -r -d '' file; do
         id=$("$nodtool" --no-color info "$file" 2>/dev/null |
             sed -n 's/^Game ID: *\([A-Z0-9]\{6\}\).*/\1/p' | head -n 1) || true
         [[ -n "$id" ]] || continue
-        if [[ "$id" == RMCP01 ]]; then
+        if [[ "$id" == RMC[PEJ]01 ]]; then
             printf '%s\n' "$file"
             return 0
         fi
@@ -573,8 +612,10 @@ find_disc_image() {
 }
 
 disc_dir="$work_dir/disc"
+project=""
 if [[ -n "$disc" ]]; then
-    [[ -e "$disc" ]] || fail "no disc at $disc"
+    # Another image than the one extracted before replaces it.
+    disc_source=$(stat -c '%n %s %Y' "$disc")
     if [[ -d "$disc" ]]; then
         disc_dir=$(cd "$disc" && pwd)
         # Some tools put the game's partition in a subfolder (DATA/, for example).
@@ -588,7 +629,7 @@ if [[ -n "$disc" ]]; then
         fi
         [[ -f "$disc_dir/sys/main.dol" && -f "$disc_dir/files/rel/StaticR.rel" ]] ||
             fail "$disc is not an extracted disc: it needs sys/main.dol and files/rel/StaticR.rel"
-    elif [[ ! -f "$disc_dir/sys/main.dol" ]]; then
+    elif [[ ! -f "$disc_dir/sys/main.dol" || "$(cat "$disc_dir.source" 2>/dev/null)" != "$disc_source" ]]; then
         get_nodtool
         disc_image=$disc
         if kind=$(archive_kind "$disc"); then
@@ -612,8 +653,13 @@ if [[ -n "$disc" ]]; then
         "$nodtool" extract -q "$disc_image" "$disc_dir.partial" ||
             fail "nodtool could not read $disc. It reads ISO, WBFS, RVZ, WIA, CISO, GCZ, NFS and TGC
     images, and those inside a .zip or .7z."
-        mv "$disc_dir.partial" "$disc_dir"
         rm -rf "$work_dir/archive"
+        [[ -f "$disc_dir.partial/sys/main.dol" && -f "$disc_dir.partial/files/rel/StaticR.rel" ]] ||
+            fail "$disc does not hold Mario Kart Wii"
+        check_disc "$disc_dir.partial"
+        rm -rf "$disc_dir" "$disc_dir.source"
+        mv "$disc_dir.partial" "$disc_dir"
+        printf '%s\n' "$disc_source" > "$disc_dir.source"
     fi
 fi
 if [[ ! -f "$disc_dir/sys/main.dol" || ! -f "$disc_dir/files/rel/StaticR.rel" ]]; then
@@ -624,12 +670,33 @@ if [[ ! -f "$disc_dir/sys/main.dol" || ! -f "$disc_dir/files/rel/StaticR.rel" ]]
     fi
 fi
 if [[ -n "$disc_dir" ]]; then
-    check_disc_id "$disc_dir"
+    [[ -n "$project" ]] || check_disc "$disc_dir"
     note "disc: $disc_dir"
+else
+    project=$(mkw_resolve_project "$source_dir" "$source_dir/Assets") ||
+        fail "the game files in $source_dir/Assets are not a supported clean disc's; pass --disc"
 fi
-mkdir -p "$source_dir/Assets"
-if [[ -n "$disc_dir" ]]; then
-    cp "$disc_dir/sys/main.dol" "$disc_dir/files/rel/StaticR.rel" "$source_dir/Assets/"
+game_release=$(mkw_project_pin "$project" game_id)
+note "release: $game_release"
+
+# The Frame's disc folder, absolute or relative to its home, and which release it holds already.
+if [[ -n "$frame" ]]; then
+    if [[ -z "$frame_disc" ]]; then
+        if [[ "$frame" == local && -n "$disc_dir" ]]; then frame_disc=$disc_dir; else frame_disc=wiicompiled/disc; fi
+    fi
+    frame_disc_path=${frame_disc#\~/}
+    has_disc=$(on_frame "$frame_disc_path" <<'EOF'
+[[ "$1" = /* ]] && d=$1 || d="$HOME/$1"
+[[ -f "$d/sys/main.dol" ]] || exit 0
+id=$(head -c 6 "$d/sys/boot.bin" 2>/dev/null | tr -dc 'A-Z0-9')
+echo "${id:-unknown}"
+EOF
+)
+    # The player's own folder may be there, so another release's disc is never deleted here.
+    [[ -z "$has_disc" || "$has_disc" == unknown || "$has_disc" == "$game_release" ]] ||
+        fail "the disc in $frame_disc on the Frame is $has_disc, but this build is for $game_release.
+    Remove that folder, or name another one with --frame-disc."
+    [[ -n "$has_disc" || -n "$disc_dir" ]] || fail "the Frame has no disc at $frame_disc yet: pass --disc"
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -637,23 +704,36 @@ fi
 # play runs. Same steps as the Quest app (android/.../RetroRewindPack.kt and GameBuild.kt).
 # Its server, versions and comparisons are up with the other version helpers.
 rr_pack="$work_dir/RetroRewind6"
-rr_payload="$work_dir/retro-wfc/binary/payload.RMCPD00.bin"
+# An update is prepared beside the pack in use, which it replaces once the game is built for it.
+rr_build=$rr_pack
 
 rr_unpack_update() {
     # rr_unpack_update URL DEST: downloads a published zip and lays its RetroRewind6/ tree over DEST.
     # Only that tree is kept; the Riivolution XML beside it belongs to a Wii setup.
     local url=${1/http:\/\/update.rwfc.net:8000\//https://update.rwfc.net/} dest=$2
     [[ "$url" == https://* ]] || fail "Retro Rewind's server gave a download that is not https: $url"
-    rm -rf "$work_dir/rr-download" "$work_dir/rr-download.zip"
+    local zip code=0
+    zip="$work_dir/rr-download-$(mkw_sha256 <<<"$url" | cut -c1-16).zip"
+    rm -rf "$work_dir/rr-download"
     mkdir -p "$work_dir/rr-download"
-    curl -fL --retry 2 --progress-bar -o "$work_dir/rr-download.zip" "$url" ||
-        fail "could not download $url"
-    unpack_archive "$work_dir/rr-download.zip" "$work_dir/rr-download" zip ||
-        fail "could not unpack $url"
+    # A download that was cut off goes on where it stopped.
+    curl -fL --retry 2 --progress-bar -C - -o "$zip" "$url" || code=$?
+    if (( code == 22 || code == 33 || code == 36 )); then
+        # The server refused to resume it (or it was complete already): from the start.
+        code=0
+        curl -fL --retry 2 --progress-bar -o "$zip" "$url" || code=$?
+    fi
+    (( code == 0 )) || fail "could not download $url; run the script again to go on with it"
+    unpack_archive "$zip" "$work_dir/rr-download" zip || {
+        rm -f "$zip"
+        fail "could not unpack $url; run the script again to download it afresh"
+    }
     [[ -d "$work_dir/rr-download/RetroRewind6" ]] || fail "$url holds no RetroRewind6 folder"
     mkdir -p "$dest"
-    cp -a "$work_dir/rr-download/RetroRewind6/." "$dest/"
-    rm -rf "$work_dir/rr-download" "$work_dir/rr-download.zip"
+    # A staged pack shares its files with the one in use (hard links), so files are replaced, not
+    # written into.
+    cp -a --remove-destination "$work_dir/rr-download/RetroRewind6/." "$dest/"
+    rm -rf "$work_dir/rr-download" "$zip"
 }
 
 if (( retro_rewind )); then
@@ -661,9 +741,9 @@ if (( retro_rewind )); then
         [[ -f "$retro_pack/Binaries/Code.pul" ]] ||
             fail "$retro_pack is not a RetroRewind6 folder: it needs Binaries/Code.pul"
         say "Copying your Retro Rewind pack"
-        rm -rf "$rr_pack.partial"
-        cp -a "$retro_pack" "$rr_pack.partial"
-        rm -rf "$rr_pack" && mv "$rr_pack.partial" "$rr_pack"
+        rm -rf "$rr_pack.next"
+        cp -a "$retro_pack" "$rr_pack.next"
+        rr_build="$rr_pack.next"
     else
         say "Checking Retro Rewind's published version"
         feed=$(rr_fetch "${rr_server}RetroRewindVersion.txt") ||
@@ -685,14 +765,21 @@ if (( retro_rewind )); then
             rm -rf "$rr_pack" && mv "$rr_pack.partial" "$rr_pack"
             installed=$(tr -d '[:space:]' < "$rr_pack/version.txt")
         fi
-        if rr_newer "$latest" "$installed"; then
+        if rr_newer "$latest" "$installed" &&
+            [[ "$(tr -d '[:space:]' 2>/dev/null < "$rr_pack.next/version.txt" || true)" == "$latest" ]]; then
+            # Prepared by an earlier run whose build did not finish.
+            rr_build="$rr_pack.next"
+        elif rr_newer "$latest" "$installed"; then
+            rr_build="$rr_pack.next"
+            rm -rf "$rr_build"
+            cp -al "$rr_pack" "$rr_build" 2>/dev/null || { rm -rf "$rr_build"; cp -a "$rr_pack" "$rr_build"; }
             deletions=$(rr_fetch "${rr_server}RetroRewindDelete.txt") ||
                 fail "could not read Retro Rewind's deletion list"
             previous=$installed
             while read -r version url; do
                 rr_newer "$version" "$previous" || continue
                 say "Applying Retro Rewind $version"
-                rr_unpack_update "$url" "$rr_pack" </dev/null
+                rr_unpack_update "$url" "$rr_build" </dev/null
                 # Each update's deletions follow it, before the next update can put a file back.
                 # Only paths inside the pack are touched, and none that climb out of it.
                 while read -r dversion dpath; do
@@ -702,22 +789,25 @@ if (( retro_rewind )); then
                     dpath=${dpath//\\//}
                     dpath=${dpath#/}
                     [[ "$dpath" == RetroRewind6/?* && "/$dpath/" != */../* ]] || continue
-                    rm -rf "${rr_pack:?}/${dpath#RetroRewind6/}"
+                    rm -rf "${rr_build:?}/${dpath#RetroRewind6/}"
                 done <<<"$deletions"
                 previous=$version
             done <<<"$updates"
             # Written last, so an interrupted update runs again next time.
-            printf '%s\n' "$latest" > "$rr_pack/version.txt"
+            rm -f "$rr_build/version.txt"
+            printf '%s\n' "$latest" > "$rr_build/version.txt"
         fi
-        note "Retro Rewind $(tr -d '[:space:]' < "$rr_pack/version.txt")"
+        note "Retro Rewind $(tr -d '[:space:]' < "$rr_build/version.txt")"
     fi
 
     # translate-mod builds the payload into the game; without it, going online jumps into code that
     # was never translated. Fetched on every build, as the Quest app does.
     say "Downloading the Retro-WFC payload for online play"
+    rr_payload="$work_dir/retro-wfc/$(mkw_retro_wfc_payload_file "$project")" ||
+        fail "there is no Retro-WFC payload for $game_release"
     mkdir -p "$(dirname "$rr_payload")"
     if curl -fsS --retry 2 --max-filesize 16777216 -H 'Accept-Encoding: identity' \
-        -o "$rr_payload.partial" 'https://rwfc.net/api/wfc/payload?g=RMCPD00'; then
+        -o "$rr_payload.partial" "$(mkw_project_pin "$project" retro_wfc_payload)"; then
         mv "$rr_payload.partial" "$rr_payload"
     elif [[ -f "$rr_payload" ]]; then
         rm -f "$rr_payload.partial"
@@ -750,7 +840,14 @@ cd /src
 Launcher/prepare-portable-tools.sh --arch aarch64 --destination /work/tools
 T=/work/tools/toolchain-aarch64/bin
 if [[ ! -x /work/dotnet/dotnet ]]; then
-    curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --install-dir /work/dotnet
+    curl -fsSL --retry 2 -o /tmp/dotnet.tar.gz \
+        https://builds.dotnet.microsoft.com/dotnet/Sdk/8.0.428/dotnet-sdk-8.0.428-linux-arm64.tar.gz
+    sha512sum --check --quiet <<<'bcc10091e404baaec01d538be8bd7125a33a8338594a6a795b1036128ace747a450d3f1482f16210b6a7ee937b911488676109156ec2c905ce31030badb1b0f2  /tmp/dotnet.tar.gz'
+    rm -rf /work/dotnet
+    mkdir -p /work/dotnet.partial
+    tar -xzf /tmp/dotnet.tar.gz -C /work/dotnet.partial
+    mv /work/dotnet.partial /work/dotnet
+    rm -f /tmp/dotnet.tar.gz
 fi
 echo "== Dawn (built once; reused until a release changes its patches)"
 Launcher/build-dawn-linux.sh --work-dir /work/dawn --cc "$T/clang" --cxx "$T/clang++" \
@@ -760,7 +857,7 @@ products=(--output-dir /work/out)
 if [[ "$RETRO_REWIND" == 1 ]]; then
     # Both products from one translation: the base game in out/, Retro Rewind in out-retro-rewind/.
     products=(--profile both --output-dir /work/out-retro-rewind --base-output-dir /work/out
-        --retro-rewind-package-dir /work/RetroRewind6 --retro-wfc-offline-dir /work/retro-wfc)
+        --retro-rewind-package-dir "/work/$RETRO_PACK" --retro-wfc-offline-dir /work/retro-wfc)
 fi
 Launcher/local-build.sh "${products[@]}" --cc "$T/clang" --cxx "$T/clang++" --fuse-ld lld \
     --cmake "$T/cmake" --ninja "$T/ninja" --dotnet /work/dotnet/dotnet --parallel "$JOBS" \
@@ -807,7 +904,8 @@ build_progress() {
 }
 
 say "Building (the first time takes hours under emulation; a log is in $work_dir/build.log)"
-if ! "$runtime" exec -e JOBS="$jobs" -e RETRO_REWIND="$retro_rewind" "$container" bash /work/container-build.sh 2>&1 |
+if ! "$runtime" exec -e JOBS="$jobs" -e RETRO_REWIND="$retro_rewind" -e RETRO_PACK="$(basename "$rr_build")" \
+    "$container" bash /work/container-build.sh 2>&1 |
     tee "$work_dir/build.log" | build_progress; then
     fail "the build stopped; the end of $work_dir/build.log says why. Run the script again to resume.
     A machine that froze ran out of memory: pass a lower --jobs."
@@ -818,6 +916,12 @@ if (( retro_rewind )); then
     [[ -x "$work_dir/out-retro-rewind/RetroRewind" ]] ||
         fail "the build finished without $work_dir/out-retro-rewind/RetroRewind"
     note "built $work_dir/out-retro-rewind/RetroRewind"
+    if [[ "$rr_build" != "$rr_pack" ]]; then
+        rm -rf "$rr_pack.old"
+        if [[ -d "$rr_pack" ]]; then mv "$rr_pack" "$rr_pack.old"; fi
+        mv "$rr_build" "$rr_pack"
+        rm -rf "$rr_pack.old"
+    fi
 fi
 
 # ---------------------------------------------------------------------------------------------
@@ -845,8 +949,6 @@ copy_to_frame() {
     fi
 }
 
-on_frame <<<'true' || fail "cannot reach $frame over SSH. Turn on Developer Mode and set a user password on the
-    Frame (Steam Settings > System), then check the address."
 frame_rsync=no
 if [[ "$frame" != local ]] && command -v rsync >/dev/null 2>&1 &&
     [[ "$(on_frame <<<'command -v rsync >/dev/null && echo yes || true')" == yes ]]; then
@@ -867,27 +969,19 @@ EOF
     on_frame "$dir" "$id" <<'EOF'
 cd "$HOME/$1" && mv -f "$2.new" "$2" && chmod -R u=rwX,go=rX . && chmod 755 "$2"
 EOF
-    # Which release is on the Frame, for --check and the game's Updates tab. A source build has no
-    # release to name, and the stamp is removed so neither claims a release this is not.
-    on_frame "$dir" "$release" <<'EOF'
-cd "$HOME/$1" && if [[ -n "$2" ]]; then printf '%s\n' "$2" > .release-tag; else rm -f .release-tag; fi
+}
+stamp() {
+    # stamp ID NAME VALUE: what --check and the game's Updates tab compare. Written once the whole
+    # install is done, so one that stopped halfway is offered again. Without a value (a source build
+    # has no release to name) the stamp is removed.
+    on_frame "devkit-game/$1" "$2" "$3" <<'EOF'
+cd "$HOME/$1" && if [[ -n "$3" ]]; then printf '%s\n' "$3" > "$2"; else rm -f "$2"; fi
 EOF
 }
 install_game "$game_id" "$work_dir/out"
 if (( retro_rewind )); then install_game RetroRewind "$work_dir/out-retro-rewind"; fi
 
-# The Frame's disc folder, absolute or relative to its home.
-if [[ -z "$frame_disc" ]]; then
-    if [[ "$frame" == local && -n "$disc_dir" ]]; then frame_disc=$disc_dir; else frame_disc=wiicompiled/disc; fi
-fi
-frame_disc_path=${frame_disc#\~/}
-has_disc=$(on_frame "$frame_disc_path" <<'EOF'
-[[ "$1" = /* ]] && d=$1 || d="$HOME/$1"
-[[ -f "$d/sys/main.dol" ]] && echo yes || true
-EOF
-)
-if [[ "$has_disc" != yes ]]; then
-    [[ -n "$disc_dir" ]] || fail "the Frame has no disc at $frame_disc yet: pass --disc"
+if [[ -z "$has_disc" ]]; then
     note "copying the extracted disc to $frame_disc (a few GB)"
     on_frame "$frame_disc_path" <<'EOF'
 [[ "$1" = /* ]] && d=$1 || d="$HOME/$1"
@@ -958,12 +1052,20 @@ if (( retro_rewind )); then register_game RetroRewind "$work_dir/out-retro-rewin
 # ---------------------------------------------------------------------------------------------
 # Updating from inside the game. Only an install on the Frame itself can do it, since that is the
 # only one with the build here; installed from a PC, the game's Updates tab says to update there.
+unit_quoted() {
+    # A systemd unit argument in quotes, with what systemd would expand escaped.
+    local text=${1//\\/\\\\}
+    text=${text//\"/\\\"}
+    printf '"%s"' "${text//%/%%}"
+}
 if [[ "$frame" == local ]]; then
     note "setting up the game's Update button"
     update_script="$work_dir/steam-frame-install.sh"
     # A copy, so an update never runs from the source tree it is about to overwrite.
-    cp -f "$source_dir/Launcher/steam-frame-install.sh" "$update_script"
-    chmod +x "$update_script"
+    # Moved into place, because during an update that file is the script now running.
+    cp -f "$source_dir/Launcher/steam-frame-install.sh" "$update_script.new"
+    chmod +x "$update_script.new"
+    mv -f "$update_script.new" "$update_script"
     mkdir -p "$game_data" "$HOME/.config/systemd/user"
     cat > "$game_data/update.conf" <<EOF
 # Written by steam-frame-install.sh: what the game's Updates tab runs. Remove this file to take the
@@ -980,18 +1082,24 @@ Description=WiiCompiled VR update
 
 [Service]
 Type=oneshot
-Environment=WIICOMPILED_UPDATE_STATUS=$game_data/update-status
-Environment=WIICOMPILED_UPDATE_REQUEST=$game_data/update-request
+Environment=$(unit_quoted "WIICOMPILED_UPDATE_STATUS=$game_data/update-status")
+Environment=$(unit_quoted "WIICOMPILED_UPDATE_REQUEST=$game_data/update-request")
 # Below the game in line for the processor and the storage, so it can keep running meanwhile.
 Nice=19
 IOSchedulingClass=idle
-ExecStart=$update_script --update --work-dir "$work_dir"
+ExecStart=:/usr/bin/env bash $(unit_quoted "$update_script") --update --work-dir $(unit_quoted "$work_dir")
+ExecStopPost=:/usr/bin/env bash $(unit_quoted "$update_script") --report-stopped
 EOF
     systemctl --user daemon-reload >/dev/null 2>&1 ||
         note "(systemd did not reload, so the Update button will not work until the Frame restarts)"
 fi
 
 save_settings
+stamp "$game_id" .release-tag "$release"
+if (( retro_rewind )); then
+    stamp RetroRewind .release-tag "$release"
+    stamp RetroRewind .pack-version "$local_pack_version"
+fi
 
 say "Done"
 status done "Updated${release:+ to }${release}"

@@ -468,7 +468,10 @@ std::string ReadInstalledSetupVersion() {
     }
     std::ifstream file(*directory / "build-fingerprint.json", std::ios::binary);
     if (!file) {
-        return {};
+        // The Steam Frame's installer stamps the release instead.
+        std::string release;
+        std::getline(std::ifstream(*directory / ".release-tag"), release);
+        return release;
     }
     const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     constexpr std::string_view kKey = "\"SetupVersion\"";

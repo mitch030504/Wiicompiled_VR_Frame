@@ -16,7 +16,7 @@ Nothing is emulated: your own disc is translated to C++, compiled for the Frame'
 and drawn through SteamVR.
 
 > [!IMPORTANT]
-> This project contains no Nintendo code, assets or game data. You need your own dump of the PAL
+> This project contains no Nintendo code, assets or game data. You need your own dump of the
 > disc. The game is built from it on your own machine, and nothing is uploaded or shared.
 
 > [!WARNING]
@@ -55,7 +55,8 @@ Later builds reuse what the first one built, so updates usually take minutes.
 
 - a Steam Frame with Developer Mode on (Steam Settings → System → Enable Developer Mode, then set a
   user password);
-- your own clean PAL `RMCP01` disc of Mario Kart Wii, as an ISO, WBFS, RVZ, WIA, CISO, GCZ or NFS
+- your own clean disc of Mario Kart Wii: European (`RMCP01`), American (`RMCE01`) or Japanese
+  (`RMCJ01`), as an ISO, WBFS, RVZ, WIA, CISO, GCZ or NFS
   image, inside a `.zip` or `.7z` if you like, or as an extracted folder;
 - about 20 GB free where the build goes (`~/wiicompiled-frame`, or another folder with
   `--work-dir`);
@@ -113,7 +114,8 @@ curl -fsSL https://raw.githubusercontent.com/mitch030504/Wiicompiled_VR_Frame/op
 
 The script reads the format from the file's contents, so a renamed file works too.
 
-The script checks that the disc is PAL `RMCP01` before building, and stops on any other. If it
+The script checks that the disc is a clean copy of one of those releases before building, and stops
+on any other. If it
 stops for any reason, the same command picks up where it left off. From a PC, it asks for the
 Frame's password when it gets there. Steam must be running on the Frame for the last step, adding
 the game to the library.
@@ -140,6 +142,14 @@ without them, the script says how to add it yourself.
 
 Start **WiiCompiled** from your library in the headset. Press the left shoulder button for the
 settings panel, and set the [recommended settings](#recommended-settings) on its **VR** tab.
+
+### Voice chat
+
+In Retro Rewind's online rooms you can talk to the other players, on the Frame, the Quest and the PC,
+including people using [MKW-VoiceChat](https://github.com/zurasaaa/MKW-VoiceChat). It is off until you
+turn it on in the settings panel's Voice tab, which first explains what it shares: voice goes straight
+between players, so they can see each other's IP address. More in
+[docs/voice-chat.md](docs/voice-chat.md).
 
 ## Updating
 
@@ -473,7 +483,9 @@ No. The game is built from your own disc, and anything built from it can't be sh
 is a one-time cost on your machine, and updates only rebuild what changed.
 
 **Which version of the game works?**
-Clean PAL `RMCP01` only. Other regions and modified discs are rejected.
+The European (`RMCP01`), American (`RMCE01`) and Japanese (`RMCJ01`) discs, unmodified. The Korean one
+and modified discs are rejected. Only the European one has been played on a Frame so far, so reports
+about the other two are welcome.
 
 **Why not install the Quest app on the Frame?**
 The Frame runs Android apps in Lepton, whose graphics driver can't pass images between the two GPU

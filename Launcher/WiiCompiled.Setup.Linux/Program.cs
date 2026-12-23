@@ -239,20 +239,37 @@ internal static class Program
 
     private static void Uninstall()
     {
-        // Matches Windows: UninstallService.cs removes the whole install directory unconditionally -
-        // there is no partial-product uninstall on either platform.
         var state = JsonState.TryRead<InstallState>(StatePath) ?? new InstallState();
         foreach (var record in state.Products.ToList())
         {
-            if (Directory.Exists(record.InstallDirectory))
-            {
-                Directory.Delete(record.InstallDirectory, recursive: true);
-            }
+            RemoveInstalledFiles(record);
             DesktopEntry.Remove(record.Profile);
             state.Products.Remove(record);
             Console.WriteLine($"Removed {record.Profile} from {record.InstallDirectory}");
         }
         JsonState.Write(StatePath, state);
+    }
+
+    /// <summary>
+    /// Deletes what publish_built_product put there, and the folder only if nothing else is in it:
+    /// --install-dir may name a folder that was the user's own.
+    /// </summary>
+    internal static void RemoveInstalledFiles(ProductInstallRecord record)
+    {
+        var directory = record.InstallDirectory;
+        // An empty name would stand for the folder itself.
+        if (!Directory.Exists(directory) || record.ExecutableName.Length == 0) return;
+        // On macOS the executable is inside <product>.app.
+        var product = record.ExecutableName.Split('/')[0];
+        foreach (var name in new[] { product, "dsp_coef.bin", "initial_pipeline_cache.db", "cacert.pem",
+                     "local-build.json", "wii_bootstrap" })
+        {
+            var path = Path.Combine(directory, name);
+            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+            else File.Delete(path);
+        }
+        if (!Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
+        else Console.WriteLine($"Kept {directory}: it holds files this setup did not install.");
     }
 
     private static int Launch(string profile, Dictionary<string, string?> flags)

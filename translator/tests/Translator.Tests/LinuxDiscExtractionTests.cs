@@ -13,6 +13,32 @@ public sealed class LinuxDiscExtractionTests
         public void Diagnostic(string line) { }
     }
 
+    [Fact]
+    public void UninstallKeepsFilesItDidNotInstall()
+    {
+        var root = Directory.CreateTempSubdirectory("linux-uninstall-test-").FullName;
+        try
+        {
+            foreach (var own in new[] { "WiiCompiled", "cacert.pem", "wii_bootstrap/a.bin", "photos/mine.jpg" })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, own))!);
+                File.WriteAllText(Path.Combine(root, own), "x");
+            }
+            var record = new ProductInstallRecord { InstallDirectory = root };
+            Program.RemoveInstalledFiles(record);
+            Assert.True(File.Exists(Path.Combine(root, "WiiCompiled")));
+
+            record.ExecutableName = "WiiCompiled";
+            Program.RemoveInstalledFiles(record);
+            Assert.Equal([Path.Combine(root, "photos")], Directory.GetFileSystemEntries(root));
+
+            Directory.Delete(Path.Combine(root, "photos"), recursive: true);
+            Program.RemoveInstalledFiles(record);
+            Assert.False(Directory.Exists(root));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
+    }
+
     [Theory]
     [InlineData("valid")]
     [InlineData("wrong-hash")]

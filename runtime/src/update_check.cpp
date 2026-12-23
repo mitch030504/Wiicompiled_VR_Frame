@@ -24,6 +24,7 @@
 #if defined(__linux__) && !defined(__ANDROID__)
 #define MKW_UPDATE_CHECK_SUPPORTED 1
 #include <sys/wait.h>
+#include <time.h>
 #else
 #define MKW_UPDATE_CHECK_SUPPORTED 0
 #endif
@@ -208,6 +209,13 @@ bool ReadStatusFile(const std::filesystem::path& file, State& state, std::string
     if (age > lifetime || age < -lifetime) {
         return false;
     }
+#if MKW_UPDATE_CHECK_SUPPORTED
+    // No update survives a restart of the Frame.
+    if (timespec uptime{}; written == "running" && clock_gettime(CLOCK_BOOTTIME, &uptime) == 0 &&
+        age > std::chrono::seconds(uptime.tv_sec)) {
+        return false;
+    }
+#endif
     if (written == "running") {
         state = State::Updating;
     } else if (written == "available") {
