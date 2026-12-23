@@ -1468,8 +1468,14 @@ after the first 15. "Even" is the share of game frames shown for exactly two ref
   `TU_DEBUG=sysmem` before the runtime creates its Vulkan instance, so it always draws directly.
   Foveation needs tiles and keeps them. The choice is made at launch: restart after switching
   foveation on or off. A `TU_DEBUG` set in the game's launch options wins.
+  At 2160x2160 per eye this took the slowest frames from 13.6 to 11 ms and the even share from
+  97.5-99.3 % to 100 %, two runs each once the shaders were cached; the average stayed 10 ms.
 - **Closing from SteamVR** ends the game normally. A session lost to a SteamVR restart is not
   rebuilt: SteamVR closes its games when it shuts down.
+
+A 30-minute race at 2160x2160 with foveation off ran without a crash, 99.6 % even over the 14 minutes
+the trace holds, and twenty tracks loaded one after another without one. The first visit to a track
+can stand still for a few seconds while its shaders compile.
 
 To trace a run, see "Eye trace" under [Diagnostics](#diagnostics).
 

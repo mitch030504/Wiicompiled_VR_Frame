@@ -42,3 +42,27 @@ curl -fsSL https://raw.githubusercontent.com/mitch030504/Wiicompiled_VR_Frame/op
 
 Add `--work-dir DIR` if the original install used a different work directory. This update rebuilds
 nearly everything, Dawn included, so it takes about as long as a first install.
+
+If you switch foveation off, restart the game: it then draws straight to memory, which held every
+frame for exactly two refreshes at the panels' full 2160x2160 in our test races.
+
+## Validation
+
+On a Steam Frame, with nobody wearing it: a 30-minute race without a crash, twenty tracks loaded one
+after another, the headset panel opened and closed for 100 seconds, and voice chat between two
+copies on the same headset. The automated tests passed: 806 for the translator and installers on
+.NET, 40 for the ARM64 runtime, 278 for the Android launcher and 14 for the Frame installer.
+
+**Not tested:**
+
+- How it looks in the headset. The measured causes of the doubled images are fixed, but nobody has
+  confirmed by eye that they are gone.
+- American and Japanese discs: the installer and tests handle them, no real disc was played.
+- Voice chat with other players, and whether the Frame's microphone picks you up.
+- Pressing the right X, Y and Menu buttons, and restarting a race from the pause menu.
+
+## Known issues
+
+- The first visit to a track can stand still for a few seconds while its shaders compile.
+- VR frame interpolation is still not recommended on the Frame, and the Android Steam Frame flavour
+  still shows no picture in Lepton. Use the native build.
