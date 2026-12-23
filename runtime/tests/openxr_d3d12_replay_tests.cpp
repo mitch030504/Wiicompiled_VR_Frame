@@ -352,6 +352,7 @@ bool OpenXRRuntime::CreateSession(const void*) {
 }
 void OpenXRRuntime::DestroySession() { m_session_running = false; compositor_open = false; }
 void OpenXRRuntime::ObserveResult(XrResult) noexcept {}
+void OpenXRRuntime::SetRoomVisible(bool) {}
 OpenXREventStatus OpenXRRuntime::PollEvents() {
     if (change_space) { ++m_reference_space_change.serial; change_space = false; }
     if (restart_session) { ++m_session_run_serial; m_session_running = true; restart_session = false; }
