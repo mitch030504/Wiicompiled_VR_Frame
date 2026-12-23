@@ -11,6 +11,7 @@
 #include "vr/openxr_vulkan_win32.h"
 #include "vr/openxr_diagnostics.h"
 
+#include <aurora/eye_trace.h>
 #include <aurora/vulkan_win32_interop.h>
 
 #include <vulkan/vulkan.h>
@@ -578,13 +579,14 @@ public:
             return OpenXRWindowsVulkanSubmissionStatus::Failed;
         }
         lock.unlock();
-        return WaitForGpu(timeout_ms, deadline);
+        return WaitForGpu(frame.xr_frame.serial, timeout_ms, deadline);
     }
 
     // SteamVR on the Steam Frame shows a released image whether or not the GPU has finished it, so
     // the images are kept until it has. Meanwhile the caller repeats the retained layer as it does
     // for any other eyes that are not ready.
-    OpenXRWindowsVulkanSubmissionStatus WaitForGpu(uint32_t timeout_ms, std::chrono::steady_clock::time_point deadline) {
+    OpenXRWindowsVulkanSubmissionStatus WaitForGpu(uint64_t token, uint32_t timeout_ms,
+                                                   std::chrono::steady_clock::time_point deadline) {
         if (completion_fence_ == VK_NULL_HANDLE) {
             return OpenXRWindowsVulkanSubmissionStatus::Success;
         }
@@ -597,6 +599,7 @@ public:
                 const VkResult result =
                     wait_for_fences_(vk_device_, 1, &completion_fence_, VK_TRUE, static_cast<uint64_t>(slice.count()));
                 if (result == VK_SUCCESS) {
+                    aurora::eye_trace::line("gpu", "%llu", static_cast<unsigned long long>(token));
                     return OpenXRWindowsVulkanSubmissionStatus::Success;
                 }
                 if (result != VK_TIMEOUT) {
@@ -751,6 +754,19 @@ public:
         }
         diagnostics::OnLayer(fresh);
         const auto& frame = retained_frame_;
+        if (aurora::eye_trace::enabled()) {
+            const uint32_t eyes = frame.presentation.mode == OpenXRWindowsVulkanFrameMode::VirtualScreen ? 1 : 2;
+            for (uint32_t eye = 0; eye < eyes; ++eye) {
+                const auto& pose = frame.xr_frame.views[eye].pose;
+                aurora::eye_trace::line("end", "%llu,%lld,%d,%u,%u,%p,%u,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f",
+                                        static_cast<unsigned long long>(frame.xr_frame.serial),
+                                        static_cast<long long>(active_frame_.predicted_display_time), fresh ? 1 : 0, eye,
+                                        retained_swapchains_[eye].acquired_index,
+                                        static_cast<void*>(retained_swapchains_[eye].handle), eyes, pose.position.x,
+                                        pose.position.y, pose.position.z, pose.orientation.x, pose.orientation.y,
+                                        pose.orientation.z, pose.orientation.w);
+            }
+        }
         if (frame.presentation.mode == OpenXRWindowsVulkanFrameMode::VirtualScreen) {
             XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
             quad.layerFlags = 0;

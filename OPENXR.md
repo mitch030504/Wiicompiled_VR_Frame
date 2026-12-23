@@ -303,7 +303,10 @@ from F10 / the headset panel (*Display refresh rate*); runtimes without the exte
 `repeat_frames` (default off, on for the Steam Frame) submits the last frame again, with the poses it
 was rendered for, on each refresh the game has no new frame for, so a runtime sees the app at the
 display's rate and does not halve it and fill refreshes itself (SteamVR on the Frame did, doubling the
-HUD while the head turned). Render-first pacing only; live from F10 / the headset panel.
+HUD while the head turned). Render-first pacing only; live from F10 / the headset panel. At a multiple
+of 60 Hz it also keeps the game's clock in step with the headset's refreshes
+(`runtime/include/vr/retrace_phase_lock.h`): each new frame moves the next retrace by at most 40 µs,
+so frames are ready midway between two deadlines instead of sliding across one.
 
 ## Controllers
 
@@ -1643,6 +1646,13 @@ problems. This instrumentation does not change frame pacing or inspect image pix
   Reference-space change events are never rate-limited.
 - **Presentation changes.** While logging is on, every `[mkw-vr] presentation=` transition is
   logged, not just the first 16.
+
+**Eye trace.** For developers: start the game with `WIICOMPILED_EYE_TRACE=/path/to/trace.csv` and it
+writes one line per event with its time (`aurora-main/include/aurora/eye_trace.h`), up to 400,000
+lines: `pub` (packet and poses published), `sink` (eyes encoded), `late` (interpolated eyes), `gpu`
+(the GPU finished them) and `end` (what each compositor frame showed; the third field after the time
+is 1 for new eyes, 0 for a repeat). Counting the `end` lines from one new frame to the next gives how
+many refreshes each frame was held for.
 
 **First-person camera logging** is off by default as well. When it is on, a race in first person
 writes a set of `[mkw-vr] first-person` and `[mkw-vr] cockpit` lines to `console.log` once per

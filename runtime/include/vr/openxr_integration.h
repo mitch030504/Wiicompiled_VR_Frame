@@ -4,6 +4,7 @@
 
 #include <aurora/aurora.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -33,6 +34,10 @@ void OpenXRShutdownBeforeAurora() noexcept;
 // aurora_end_frame_tagged() seals the current frame. No-op unless the pacing
 // thread has fallen back to desktop rendering.
 void OpenXRServiceProducerFrameBoundary() noexcept;
+
+// How much later (or earlier) the game's next retrace should come to stay in step with the headset
+// (vr/retrace_phase_lock.h). Each value is handed out once; zero while no eyes are being shown.
+std::chrono::nanoseconds OpenXRTakeRetraceNudge() noexcept;
 
 bool OpenXRIsRunning() noexcept;
 

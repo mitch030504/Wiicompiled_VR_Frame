@@ -17,6 +17,8 @@
 #include "vr/mkw_vr_policy.h"
 #include "vr/mkw_vr_instrumentation.h"
 #include "vr/openxr_diagnostics.h"
+#include "vr/retrace_phase_lock.h"
+#include <aurora/eye_trace.h>
 #include <aurora/gfx.h>
 
 #include <algorithm>
@@ -744,6 +746,8 @@ public:
         return resolution;
     }
 
+    int64_t TakeRetraceNudge() noexcept { return retrace_nudge_.exchange(0, std::memory_order_relaxed); }
+
     void ServiceProducerFrameBoundary() noexcept {
         if (teardown_requested_.load(std::memory_order_acquire)) {
             Shutdown();
@@ -1410,6 +1414,14 @@ private:
             return KeepAlive();
         }
 
+        if (repeat_frames) {
+            const std::chrono::nanoseconds since_wake =
+                std::chrono::steady_clock::now() - runtime_->LastWaitFrameReturn();
+            retrace_nudge_.store(retrace_lock_.Observe(since_wake.count(), runtime_->LastWaitFramePeriod(),
+                                                       std::chrono::nanoseconds(kRepeatFrameMargin).count()),
+                                 std::memory_order_relaxed);
+        }
+
         // The eyes are rendered: begin the compositor frame, complete the backend copy, end.
         OpenXRBackendFrame frame{};
         const OpenXRBeginStatus begin = backend_->BeginFrameForPacket(packet, frame);
@@ -1533,6 +1545,17 @@ private:
         // Voice chat places race voices around the listener's head.
         OpenXRPublishHeadRotation(destination.eyes[0].viewFromCenter);
         BuildCockpit(source, position_valid, units_per_meter, lean_back_radians, destination.cockpit);
+        if (aurora::eye_trace::enabled()) {
+            for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+                const auto& pose = source.xr_frame.views[eye].pose;
+                aurora::eye_trace::line("pub", "%llu,%lld,%u,%u,%u,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f",
+                                        static_cast<unsigned long long>(source.xr_frame.serial),
+                                        static_cast<long long>(source.xr_frame.predicted_display_time), eye,
+                                        destination.eyes[eye].width, destination.eyes[eye].height,
+                                        pose.position.x, pose.position.y, pose.position.z, pose.orientation.x,
+                                        pose.orientation.y, pose.orientation.z, pose.orientation.w);
+            }
+        }
     }
 
     // Eye-tracked foveation: where the eyes look, in each eye's own view (the views may be canted),
@@ -2139,6 +2162,8 @@ private:
     std::atomic<float> rendered_fps_{0};
     std::chrono::steady_clock::time_point timing_start_ = std::chrono::steady_clock::now();
     uint32_t timing_submissions_ = 0;
+    RetracePhaseLock retrace_lock_; // pacing thread only
+    std::atomic<int64_t> retrace_nudge_{0};
     // [vr] adaptive_resolution: measured on the pacing thread, read where eyes are published.
     AdaptiveResolution adaptive_resolution_;
     std::atomic<float> adaptive_scale_{1.0f};
@@ -2225,6 +2250,14 @@ void OpenXRShutdownBeforeAurora() noexcept {
 void OpenXRServiceProducerFrameBoundary() noexcept {
 #if MKW_OPENXR_GRAPHICS_BACKEND
     OpenXRIntegration::Get().ServiceProducerFrameBoundary();
+#endif
+}
+
+std::chrono::nanoseconds OpenXRTakeRetraceNudge() noexcept {
+#if MKW_OPENXR_GRAPHICS_BACKEND
+    return std::chrono::nanoseconds(OpenXRIntegration::Get().TakeRetraceNudge());
+#else
+    return std::chrono::nanoseconds::zero();
 #endif
 }
 

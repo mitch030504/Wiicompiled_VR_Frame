@@ -1,4 +1,5 @@
 #include <aurora/aurora.h>
+#include <aurora/eye_trace.h>
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
@@ -1324,6 +1325,8 @@ std::optional<PendingStereoSink> run_stereo_sink(wgpu::CommandEncoder& encoder, 
       .logicalFrame = logicalFrame,
       .mode = mode,
   };
+  eye_trace::line("sink", "%llu,%u,%u", static_cast<unsigned long long>(frameToken), logicalFrame,
+                  static_cast<uint32_t>(mode));
   for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
     const auto& output = g_stereoEyeTargets[eye].output();
     frame.eyes[eye] = {
@@ -2676,6 +2679,8 @@ void run_retained_stereo_frame(gfx::SealedFrame& sealedFrame) noexcept {
     return;
   float weight;
   auto replay = interpolated_stereo_frame(*input, weight);
+  eye_trace::line("late", "%llu,%u,%.4f", static_cast<unsigned long long>(input->frameToken),
+                  g_retainedStereo.logicalFrame, weight);
   auto encoder = g_device.CreateCommandEncoder();
   if (!gfx::prepare_late_stereo_replay(sealedFrame, encoder, replay, weight))
     return;

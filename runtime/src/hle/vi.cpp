@@ -327,7 +327,8 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         g_vi.fieldOdd = !g_vi.fieldOdd;
         g_vi.currentFrameBuffer = g_vi.nextFrameBuffer;
         currentFb = g_vi.currentFrameBuffer;
-        g_vi.lastRetrace = retraceStamp;
+        // In a headset the next retrace may move a few microseconds to stay in step with its refreshes.
+        g_vi.lastRetrace = retraceStamp + mkw::vr::OpenXRTakeRetraceNudge();
         retraceValue = g_vi.retraceCount;
         preCb = g_vi.preRetraceCallback;
         postCb = g_vi.postRetraceCallback;
@@ -1036,7 +1037,7 @@ extern "C" void VIGetCurrentLine_HLE_801bac48(CpuContext* ctx)
         last = g_vi.lastRetrace;
     }
     const auto now = Clock::now();
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last);
+    const auto elapsed = std::max(0us, std::chrono::duration_cast<std::chrono::microseconds>(now - last));
     uint32_t line = 0;
     if (interval.count() > 0 && height > 0) {
         const uint64_t scaled = static_cast<uint64_t>(elapsed.count()) * height;

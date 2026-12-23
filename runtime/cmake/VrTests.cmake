@@ -60,9 +60,11 @@ target_include_directories(mkw_vr_wii_remote_tests PRIVATE "${MKW_VR_TEST_RUNTIM
 target_compile_features(mkw_vr_wii_remote_tests PRIVATE cxx_std_17)
 add_test(NAME mkw_vr_wii_remote_tests COMMAND mkw_vr_wii_remote_tests)
 
-# Eye-tracked foveation (vr/eye_gaze.h), races' adaptive resolution, and the AX mix
-# kernels' AVX2 and NEON forms against their scalar reference loops.
-foreach(test_name mkw_vr_adaptive_resolution_tests mkw_vr_eye_gaze_tests mkw_ax_mix_kernels_tests)
+# Eye-tracked foveation (vr/eye_gaze.h), races' adaptive resolution, the game clock's lock to
+# the headset's refreshes, and the AX mix kernels' AVX2 and NEON forms against their scalar
+# reference loops.
+foreach(test_name mkw_vr_adaptive_resolution_tests mkw_vr_eye_gaze_tests mkw_vr_retrace_phase_lock_tests
+                  mkw_ax_mix_kernels_tests)
     string(REGEX REPLACE "^mkw_" "" test_source "${test_name}")
     add_executable(${test_name} "${MKW_VR_TEST_RUNTIME_DIR}/tests/${test_source}.cpp")
     target_include_directories(${test_name} PRIVATE "${MKW_VR_TEST_RUNTIME_DIR}/include")

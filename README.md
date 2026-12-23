@@ -434,7 +434,8 @@ Copying under a new name and moving it into place works even while the game is o
   ran it at half rate and filled every other refresh itself, even with Motion Smoothing off. With
   `[vr] repeat_frames`, the pacing thread waits for the next frame until 1.5 ms before SteamVR's
   next wake, then submits the last frame again with the head pose it was drawn for, and SteamVR
-  turns it to the current pose.
+  turns it to the current pose. The game's clock is nudged by up to 40 µs a frame to stay in step
+  with the display, so every frame is held for two refreshes and never one or three.
 - **Eye-tracked foveation.** `XR_EXT_eye_gaze_interaction` gives the gaze, and Aurora picks a
   fragment density map centred on it, snapped to cells of about 3 degrees
   (`aurora-main/lib/gfx/foveation.hpp`), keeping up to 128 per eye. Each map has its own memory
