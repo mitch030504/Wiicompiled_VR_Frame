@@ -175,4 +175,7 @@ jobs:
 
       - name: Test execution substrate
         shell: bash
-        run: ctest --test-dir build-macos --output-on-failure
+        # Only what the step above builds; the VR and voice tests run in the other jobs.
+        run: >-
+          ctest --test-dir build-macos --output-on-failure --no-tests=error
+          -R '^mkw_(platform_paths|runtime_config|nand_save|nand_settings|sc_serial|input_expr|motion_trick|bluetooth_controller|macos_[a-z_]+)_tests$'
