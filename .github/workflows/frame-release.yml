@@ -12,11 +12,16 @@ on:
       tag:
         description: Release tag, frame-<something>; docs/releases/<tag>.md holds its notes
         required: true
-        default: frame-beta-4
+        default: frame-beta-5
 permissions:
   contents: write
 jobs:
+  tests:
+    uses: ./.github/workflows/build.yml
+    permissions:
+      contents: read
   release:
+    needs: tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

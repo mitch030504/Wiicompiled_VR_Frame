@@ -5,6 +5,8 @@ on:
     branches: [main, openxr-work]
   pull_request:
   workflow_dispatch:
+  # frame-release.yml runs these tests before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -65,6 +67,49 @@ jobs:
         run: |
           # bash -n checks only its first argument.
           git ls-files '*.sh' '*.command' | while read -r script; do bash -n "$script" || exit 1; done
+  frame_runtime:
+    name: Steam Frame runtime (ARM64 Linux, OpenXR)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the development headers the Frame installer uses
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config zlib1g-dev libvulkan-dev libx11-dev \
+            libx11-xcb-dev libxcb1-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev \
+            libgles-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev \
+            libusb-1.0-0-dev
+      - name: Prepare the pinned toolchain
+        run: |
+          Launcher/prepare-portable-tools.sh --arch aarch64 --destination "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools/toolchain-aarch64/bin" >> "$GITHUB_PATH"
+      - name: Translate a synthetic game, build the runtime and run its tests
+        run: Launcher/test-recompilation.sh "$RUNNER_TEMP/recomp-test"
+
+  android_tests:
+    name: Android launcher tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Fetch the pinned SDL3 package
+        shell: pwsh
+        run: ./android/Prepare-QuestDependencies.ps1
+      - name: Run the unit tests
+        working-directory: android
+        run: bash gradlew --no-daemon testModernQuestDebugUnitTest testSteamFrameDebugUnitTest --continue
+
   platform_tests:
     name: Host platform (${{ matrix.runner }})
     strategy:
