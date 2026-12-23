@@ -124,6 +124,13 @@ inline XrRect2Di OpenXRVirtualScreenContentRect(uint32_t width, uint32_t height,
     return rect;
 }
 
+// The size to use when images were `last` pixels wide and `now` is asked for: the last one while the
+// two are within 2% of each other, so a value that wavers does not rebuild the images each time.
+constexpr uint32_t OpenXRSteadySize(uint32_t last, uint32_t now) noexcept {
+    return (last > now ? last - now : now - last) <= last / 50 ? last : now;
+}
+static_assert(OpenXRSteadySize(0, 900) == 900 && OpenXRSteadySize(900, 903) == 900 && OpenXRSteadySize(900, 880) == 880);
+
 struct OpenXRPresentation {
     OpenXRFrameMode mode = OpenXRFrameMode::ImmersiveProjection;
 

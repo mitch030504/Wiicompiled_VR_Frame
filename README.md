@@ -200,6 +200,7 @@ on the Frame. Quit the game before editing the file, since the game saves its se
 | `[vr] repeat_frames` | `true` (default) | Without it SteamVR halves the game's rate and fills in refreshes itself. |
 | `[vr] frame_interpolation_fps` | `0` (default) | In-between frames need 120 eye pairs a second, which made things worse on the Frame. |
 | `[vr] adaptive_resolution` | `false` (default) | Experimental and not yet tried in a race on the Frame. When on, races drop to as little as 70% of `render_scale` while frames fall behind 60 FPS, and climb back once they keep up. |
+| `[vr] passthrough` | `false` (default) | `true` shows your room around the menu screen and the immersive window. Races in the full view never show it. |
 | `[video] resolution_multiplier` | `2` | The game's own frame, which the eyes are made from. 4x is far too heavy for the Frame's GPU. |
 
 The game should run at a **refresh rate of 120 Hz** and a **resolution per eye of 2160** in SteamVR's own

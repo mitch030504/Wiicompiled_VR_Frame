@@ -886,6 +886,8 @@ public:
         }
         diagnostics::OnLayer(fresh);
         const auto& frame = retained_frame_;
+        // Kept while no frame is retained, so the room stays in view through a recenter.
+        runtime_->SetRoomVisible(frame.presentation.passthrough);
         if (aurora::eye_trace::enabled()) {
             const uint32_t eyes = frame.presentation.mode == OpenXRWindowsVulkanFrameMode::VirtualScreen ? 1 : 2;
             for (uint32_t eye = 0; eye < eyes; ++eye) {
@@ -904,9 +906,10 @@ public:
             quad.layerFlags = 0;
             quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             quad.subImage.swapchain = retained_swapchains_[0].handle;
-            quad.subImage.imageRect = {{0, 0},
-                                       {static_cast<int32_t>(retained_swapchains_[0].width),
-                                        static_cast<int32_t>(retained_swapchains_[0].height)}};
+            // Only the picture, not the black bands letterboxing it into the eye-sized image: they
+            // would frame it against the room.
+            quad.subImage.imageRect = OpenXRVirtualScreenContentRect(
+                retained_swapchains_[0].width, retained_swapchains_[0].height, frame.presentation.quad_content_aspect);
             quad.subImage.imageArrayIndex = 0;
             if (frame.presentation.quad_anchored) {
                 // Placed in the application space, so the screen keeps its place
@@ -921,9 +924,11 @@ public:
                 quad.pose.position = {
                     0.0f, 0.0f, -std::max(0.25f, frame.presentation.quad_distance_meters)};
             }
-            quad.size.width = std::max(0.25f, frame.presentation.quad_width_meters);
-            quad.size.height = quad.size.width * static_cast<float>(retained_swapchains_[0].height) /
-                               static_cast<float>(retained_swapchains_[0].width);
+            // The whole image would be quad_width_meters across: the crop keeps that size per pixel.
+            const float meters_per_pixel = std::max(0.25f, frame.presentation.quad_width_meters) /
+                                           static_cast<float>(retained_swapchains_[0].width);
+            quad.size.width = meters_per_pixel * static_cast<float>(quad.subImage.imageRect.extent.width);
+            quad.size.height = meters_per_pixel * static_cast<float>(quad.subImage.imageRect.extent.height);
             return EndFrameWithPanel(frame, reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad));
         } else {
             std::array<XrCompositionLayerProjectionView, kOpenXREyeCount> views{};
@@ -933,7 +938,8 @@ public:
                 views[eye].pose.position = frame.xr_frame.views[eye].pose.position;
                 views[eye].fov = frame.xr_frame.views[eye].fov;
                 views[eye].subImage.swapchain = retained_swapchains_[eye].handle;
-                // The eyes may fill only a corner of the image ([vr] adaptive_resolution).
+                // The eyes may fill only a corner of the image ([vr] adaptive_resolution, and the
+                // immersive window's eyes, which are only the window).
                 views[eye].subImage.imageRect = {
                     {0, 0},
                     {static_cast<int32_t>(std::min(frame.render_width[eye], retained_swapchains_[eye].width)),
@@ -941,7 +947,9 @@ public:
                 views[eye].subImage.imageArrayIndex = 0;
             }
             XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-            projection.layerFlags = 0;
+            // The immersive window's eyes are transparent outside the window (premultiplied alpha).
+            projection.layerFlags =
+                frame.presentation.immersive_window ? XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT : 0;
             projection.space = runtime_->AppSpace();
             projection.viewCount = kOpenXREyeCount;
             projection.views = views.data();

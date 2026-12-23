@@ -799,6 +799,16 @@ bool OpenXRRuntime::LocateViewsForFrame(OpenXRFrame& frame) {
     return true;
 }
 
+void OpenXRRuntime::SetRoomVisible(bool visible) {
+    const XrEnvironmentBlendMode mode =
+        visible ? XR_ENVIRONMENT_BLEND_MODE_ALPHA_BLEND : m_config.preferred_blend_mode;
+    if (mode == m_blend_mode || !Contains(m_supported_blend_modes, mode)) {
+        return;
+    }
+    m_blend_mode = mode;
+    Log(OpenXRLogLevel::Info, visible ? "the room shows around the game" : "the room is hidden");
+}
+
 bool OpenXRRuntime::EndFrame(
     const OpenXRFrame& frame,
     const XrCompositionLayerBaseHeader* const* layers,
