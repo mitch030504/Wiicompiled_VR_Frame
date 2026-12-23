@@ -181,6 +181,7 @@ public:
     for (uint32_t i = 0; i < images; ++i) {
       wgpu::TexelCopyTextureInfo source, destination;
       source.texture = *sources[i].texture;
+      source.origin.z = sources[i].layer; // both eyes are layers of one texture under multiview
       destination.texture = active[i];
       wgpu::Extent3D size{sources[i].size.width, sources[i].size.height, 1};
       encoder.CopyTextureToTexture(&source, &destination, &size);

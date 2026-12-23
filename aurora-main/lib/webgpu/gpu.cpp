@@ -802,15 +802,15 @@ bool initialize(AuroraBackend auroraBackend) {
            feature == wgpu::FeatureName::SharedFenceSyncFD)) {
         requiredFeatures.push_back(feature);
       }
-#if defined(WGPU_DAWN_RENDER_PASS_MULTIVIEW_INIT)
+#endif
+#if defined(__linux__) && defined(WGPU_DAWN_RENDER_PASS_MULTIVIEW_INIT)
       // Both eyes of an immersive frame in one render pass (gfx/stereo_multiview.hpp), from a Dawn
-      // built with Aurora's patches.
+      // built with Aurora's patches: the Quest's and the Steam Frame's (__linux__ is both).
       if (g_config.xrInterop && g_backendType == wgpu::BackendType::Vulkan &&
           feature == wgpu::FeatureName::DawnMultiview) {
         requiredFeatures.push_back(feature);
         multiviewSupported = true;
       }
-#endif
 #endif
 #if defined(WEBGPU_DAWN) && defined(__APPLE__)
       // Apple Vision Pro: the compositor side shares eyes through IOSurfaces
