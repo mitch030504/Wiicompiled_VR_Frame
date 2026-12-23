@@ -356,9 +356,10 @@ switch.
 
 The Steam Frame's controllers get their own profile where the runtime offers it
 (`XR_VALVE_frame_controller_interaction`, `/interaction_profiles/valve/frame_controller_valve`):
-right A, B, trigger and stick as above, left View as the left menu (+), the left shoulder as left Y
-(the settings panel), and the left D-pad as the Wii Remote's D-pad (the gamepad's D-pad in
-`"gamepad"` mode). The table is in the README, Controls.
+right A, B, trigger and stick as above, left View and right Menu as the left menu (+), the left
+shoulder as left Y (the settings panel), and the left D-pad as the Wii Remote's D-pad (the gamepad's
+D-pad in `"gamepad"` mode). Right X and Y are the gamepad's X and Y and do nothing in Wii Remote mode.
+The table is in the README, Controls.
 
 **Motion.** Each XR frame the aim and grip poses are located at the measured current time
 (`XR_KHR_win32_convert_performance_counter_time`, `XR_KHR_convert_timespec_time` on Android), not

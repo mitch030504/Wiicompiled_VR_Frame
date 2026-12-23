@@ -416,7 +416,7 @@ bool OpenXRInput::CreateActions() {
         const char* localized;
         XrActionType type;
     };
-    const std::array<Spec, 14> specs{{
+    const std::array<Spec, 16> specs{{
         {&m_thumbstick, "thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT},
         {&m_thumbstick_click, "thumbstick_click", "Thumbstick Click", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_trigger, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT},
@@ -424,6 +424,8 @@ bool OpenXRInput::CreateActions() {
         {&m_button_primary, "button_primary", "A / X", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_button_secondary, "button_secondary", "B / Y", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_menu, "menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_face_x, "face_x", "X", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_face_y, "face_y", "Y", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_up, "dpad_up", "D-pad Up", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_down, "dpad_down", "D-pad Down", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_left, "dpad_left", "D-pad Left", XR_ACTION_TYPE_BOOLEAN_INPUT},
@@ -553,7 +555,8 @@ bool OpenXRInput::SuggestBindings() {
     // The Steam Frame's controllers (XR_VALVE_frame_controller_interaction). Without the profile
     // SteamVR presents them as Touch controllers, which loses the left D-pad. Its left hand has a
     // D-pad where Touch has X and Y, a View button for the menu and a shoulder button, which takes
-    // left Y's place as the settings panel's button. Right X, Y, menu and shoulder stay free.
+    // left Y's place as the settings panel's button. Its right hand has four face buttons and a Menu
+    // button. The right shoulder stays free.
     const auto& extensions = m_runtime->EnabledExtensions();
     if (std::find(extensions.begin(), extensions.end(), "XR_VALVE_frame_controller_interaction") !=
         extensions.end()) {
@@ -569,7 +572,10 @@ bool OpenXRInput::SuggestBindings() {
             {&m_button_primary, "/user/hand/right/input/a/click"},
             {&m_button_secondary, "/user/hand/right/input/b/click"},
             {&m_button_secondary, "/user/hand/left/input/shoulder/click"},
+            {&m_face_x, "/user/hand/right/input/x/click"},
+            {&m_face_y, "/user/hand/right/input/y/click"},
             {&m_menu, "/user/hand/left/input/view/click"},
+            {&m_menu, "/user/hand/right/input/menu/click"},
             {&m_dpad_up, "/user/hand/left/input/dpad_up/click"},
             {&m_dpad_down, "/user/hand/left/input/dpad_down/click"},
             {&m_dpad_left, "/user/hand/left/input/dpad_left/click"},
@@ -1009,6 +1015,7 @@ void OpenXRInput::Destroy() {
     }
     m_thumbstick = m_thumbstick_click = m_trigger = m_squeeze = XR_NULL_HANDLE;
     m_button_primary = m_button_secondary = m_menu = m_haptic = XR_NULL_HANDLE;
+    m_face_x = m_face_y = XR_NULL_HANDLE;
     m_dpad_up = m_dpad_down = m_dpad_left = m_dpad_right = XR_NULL_HANDLE;
     m_gaze_pose = XR_NULL_HANDLE;
     m_gaze_valid = false;
@@ -1130,6 +1137,8 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         inputs.primary = boolean(m_button_primary, hand, &primary_active);
         inputs.secondary = boolean(m_button_secondary, hand, &secondary_active);
         inputs.menu = boolean(m_menu, hand);
+        inputs.face_x = boolean(m_face_x, hand);
+        inputs.face_y = boolean(m_face_y, hand);
         inputs.dpad_up = boolean(m_dpad_up, hand);
         inputs.dpad_down = boolean(m_dpad_down, hand);
         inputs.dpad_left = boolean(m_dpad_left, hand);
@@ -1143,6 +1152,10 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         m_squeeze_active[hand] = squeeze_active;
         select_active[hand] = hand == 1 ? primary_active : secondary_active;
     }
+
+    // Only the Steam Frame's right controller has a menu button for the game; it is the left one's twin.
+    hands[0].menu = hands[0].menu || hands[1].menu;
+    hands[1].menu = false;
 
     PollInjection();
     if (Injected("up")) {
@@ -1316,8 +1329,8 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
 
         pad.buttons[SDL_GAMEPAD_BUTTON_SOUTH] = right.primary || injected("a");
         pad.buttons[SDL_GAMEPAD_BUTTON_EAST] = right.secondary || injected("b");
-        pad.buttons[SDL_GAMEPAD_BUTTON_WEST] = left.primary || injected("x");
-        pad.buttons[SDL_GAMEPAD_BUTTON_NORTH] = left.secondary || injected("y");
+        pad.buttons[SDL_GAMEPAD_BUTTON_WEST] = left.primary || right.face_x || injected("x");
+        pad.buttons[SDL_GAMEPAD_BUTTON_NORTH] = left.secondary || right.face_y || injected("y");
         pad.buttons[SDL_GAMEPAD_BUTTON_START] = left.menu || injected("start");
         pad.buttons[SDL_GAMEPAD_BUTTON_LEFT_STICK] = left.thumbstick_click;
         pad.buttons[SDL_GAMEPAD_BUTTON_RIGHT_STICK] = right.thumbstick_click;

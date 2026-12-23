@@ -398,6 +398,10 @@ struct HandInputs {
     bool dpad_down = false;
     bool dpad_left = false;
     bool dpad_right = false;
+    // The Steam Frame's right X and Y: a gamepad's, and nothing to the Wii Remote, whose + and
+    // settings panel they would open in the middle of a race.
+    bool face_x = false;
+    bool face_y = false;
 };
 
 // Adapted from DolphinXR's default "OpenXR Wii Remote" profile

@@ -72,6 +72,13 @@ extern "C" void PAD_HLE_SetRumbleEnabled(bool enabled);
 #include <aurora/aurora.h>
 #include <aurora/gfx.h>
 
+// The button that opens the settings panel in the headset, as its controller names it.
+#if defined(MKW_HEADSET_STEAM_FRAME)
+#define MKW_VR_PANEL_BUTTON "left shoulder button"
+#else
+#define MKW_VR_PANEL_BUTTON "left Y button"
+#endif
+
 extern "C" int g_gxFrameCount;
 
 // Defined in runtime/src/hle/audio/ax_mix.cpp. That header is private to the HLE
@@ -979,11 +986,15 @@ void DrawVrControllerSettings() {
             "Wii Remote + Nunchuk: the right controller is a Wii Remote, with motion and a pointer "
             "that lands where you aim on the virtual screen; the left one is the Nunchuk.\n"
             "  Right: A = A, trigger = B, B = C (look behind), stick up/down = 1/2\n"
+#if defined(MKW_HEADSET_STEAM_FRAME)
+            "  Left: stick = Nunchuk stick, trigger = Z, View = +, shoulder = settings panel, D-pad = D-pad\n"
+#else
             "  Left: stick = Nunchuk stick, trigger = Z, X or menu = +, Y = settings panel\n"
+#endif
             "  The grips press nothing; they take hold of the wheel with hand steering.\n"
             "Gamepad: both controllers are one ordinary controller, read as a GameCube pad.\n"
             "None: the game does not see the VR controllers at all and they take no controller port,\n"
-            "so a desktop gamepad or a Wii Remote plays instead. Left Y still opens the settings panel.\n"
+            "so a desktop gamepad or a Wii Remote plays instead. The " MKW_VR_PANEL_BUTTON " still opens the settings panel.\n"
             "Applies immediately; the game sees the controller change as a reconnection.");
     }
     if (mkw::vr::OpenXRIsRunning() &&
@@ -2040,7 +2051,7 @@ void DrawVrSettings() {
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         ImGui::SetTooltip(
             "Opens these settings on a panel in front of you, in menus and races alike.\n"
-            "In the headset, left Y opens and closes it too (with Gamepad VR controllers,\n"
+            "In the headset, the " MKW_VR_PANEL_BUTTON " opens and closes it too (with Gamepad VR controllers,\n"
             "click both thumbsticks together instead).\n"
             "Aim at it and pull a trigger to change a setting; push a thumbstick to scroll.\n"
             "While it is open the game does not see the VR controllers.");
@@ -3213,7 +3224,7 @@ void DrawVrSettingsPanelWindow() {
         ImGui::TextDisabled("%s to close. The game does not see the controllers meanwhile.",
                             mkw::vr::OpenXRGetControllerMode() == mkw::vr::OpenXRControllerMode::Gamepad
                                 ? "Click both thumbsticks or press Menu"
-                                : "Press left Y or Menu");
+                                : "Press the " MKW_VR_PANEL_BUTTON " or Menu");
         ImGui::Separator();
         if (g_vrSettingsPanel.quitPromptOpen) {
             DrawVrQuitPrompt();

@@ -214,12 +214,13 @@ The Frame's controllers have their own bindings, so the left D-pad works:
 | Right B | C (look behind) | East (B) |
 | Right trigger | B | Right trigger |
 | Right stick up / down | 1 / 2 | Right stick |
-| Left View | + (pause) | Start |
+| Left View, right Menu | + (pause) | Start |
 | Left shoulder | Settings panel | North (Y) |
 | Left D-pad | Wii Remote D-pad | D-pad |
 | Left stick, left trigger | Nunchuk stick, Z | Left stick, left trigger |
 | Grips, stick clicks, motion, aim | as on Quest Touch ([`OPENXR.md`](OPENXR.md), Controllers) | as on Touch |
-| Right X, Y, menu and shoulder | unbound | unbound |
+| Right X, Y | unbound | West (X, look behind), North (Y) |
+| Right shoulder | unbound | unbound |
 
 ## Known issues
 
