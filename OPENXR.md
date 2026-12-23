@@ -1622,6 +1622,7 @@ When it is on, `console.log` receives lines tagged `[runtime] [xr-diag]`
 | `input-sync`, `sync-actions` | Complete input update and its xrSyncActions call. |
 | `publish`, `withdraw` | Packet construction/publication and withdrawal, including mutex waits. |
 | `set-targets` | D3D12/Vulkan bridge target registration, including its mutex wait. |
+| `gpu-completion` | Linux Vulkan: the part of `submission-wait` spent waiting for the GPU to finish the eyes, which are only released after that. |
 | `submission-wait` | Actual time waiting for a render result, including timeout paths; compare against the requested 50 ms. |
 | `cancel` | Bridge cancellation attempt, whether it succeeds or fails. |
 | `cancel-age` | Publication to cancellation, including packets never picked up. |

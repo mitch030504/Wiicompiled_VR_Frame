@@ -161,7 +161,10 @@ public:
         create.vulkanAllocator = static_cast<const VkAllocationCallbacks*>(allocator);
         VkResult result = VK_ERROR_INITIALIZATION_FAILED;
         const XrResult xr = owner.create_device_(owner.runtime_->Instance(), &create, reinterpret_cast<VkDevice*>(out), &result);
-        if (XR_SUCCEEDED(xr) && result == VK_SUCCESS) owner.timeline_semaphores_ = timeline.timelineSemaphore == VK_TRUE;
+        if (XR_SUCCEEDED(xr) && result == VK_SUCCESS) {
+            owner.timeline_semaphores_ = timeline.timelineSemaphore == VK_TRUE;
+            owner.get_proc_ = get_proc;
+        }
         return XR_SUCCEEDED(xr) ? result : VK_ERROR_INITIALIZATION_FAILED;
     }
     bool QueryGraphicsRequirements(OpenXRRuntime& runtime) {
@@ -245,6 +248,7 @@ public:
         }
         bridge_enabled_ = true;
         bound_ = true;
+        CreateCompletionFence(static_cast<VkDevice>(handles.device), handles.queueFamily, handles.queueIndex);
         std::ostringstream message;
         message << "OpenXR Vulkan swapchains ready: VkFormat " << static_cast<int64_t>(swapchain_format_)
                 << " (Aurora " << static_cast<int64_t>(aurora_format_) << "), eyes "
@@ -252,7 +256,7 @@ public:
                 << eye_swapchains_[1].width << 'x' << eye_swapchains_[1].height << ", Vulkan "
                 << VK_API_VERSION_MAJOR(instance_api_version_) << '.' << VK_API_VERSION_MINOR(instance_api_version_)
                 << " instance, timeline semaphores " << (timeline_semaphores_ ? "enabled" : "not enabled")
-                << "; same-queue native eye copies";
+                << "; same-queue native eye copies" << (completion_fence_ ? ", released once the GPU finished them" : "");
         Log(OpenXRLogLevel::Info, message.str());
         return true;
     }
@@ -556,6 +560,7 @@ public:
         if (!frame.expects_gpu_submission) {
             return OpenXRWindowsVulkanSubmissionStatus::Success;
         }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
         std::unique_lock lock(submission_mutex_);
         const auto ready = [&] {
             return shutting_down_ ||
@@ -569,8 +574,44 @@ public:
         if (shutting_down_) {
             return OpenXRWindowsVulkanSubmissionStatus::ShuttingDown;
         }
-        return submission_success_ ? OpenXRWindowsVulkanSubmissionStatus::Success
-                                   : OpenXRWindowsVulkanSubmissionStatus::Failed;
+        if (!submission_success_) {
+            return OpenXRWindowsVulkanSubmissionStatus::Failed;
+        }
+        lock.unlock();
+        return WaitForGpu(timeout_ms, deadline);
+    }
+
+    // SteamVR on the Steam Frame shows a released image whether or not the GPU has finished it, so
+    // the images are kept until it has. Meanwhile the caller repeats the retained layer as it does
+    // for any other eyes that are not ready.
+    OpenXRWindowsVulkanSubmissionStatus WaitForGpu(uint32_t timeout_ms, std::chrono::steady_clock::time_point deadline) {
+        if (completion_fence_ == VK_NULL_HANDLE) {
+            return OpenXRWindowsVulkanSubmissionStatus::Success;
+        }
+        return diagnostics::Measure(diagnostics::Stage::GpuCompletion, [&] {
+            const bool forever = timeout_ms == std::numeric_limits<uint32_t>::max();
+            for (;;) {
+                const auto left = std::max(std::chrono::nanoseconds(0),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()));
+                const auto slice = forever ? std::chrono::nanoseconds(std::chrono::milliseconds(100)) : left;
+                const VkResult result =
+                    wait_for_fences_(vk_device_, 1, &completion_fence_, VK_TRUE, static_cast<uint64_t>(slice.count()));
+                if (result == VK_SUCCESS) {
+                    return OpenXRWindowsVulkanSubmissionStatus::Success;
+                }
+                if (result != VK_TIMEOUT) {
+                    Fail("the Vulkan device was lost while rendering the eyes");
+                    return OpenXRWindowsVulkanSubmissionStatus::Failed;
+                }
+                if (!forever) {
+                    return OpenXRWindowsVulkanSubmissionStatus::Timeout;
+                }
+                std::lock_guard lock(submission_mutex_);
+                if (shutting_down_) {
+                    return OpenXRWindowsVulkanSubmissionStatus::ShuttingDown;
+                }
+            }
+        });
     }
 
     bool TryCancelPendingFrame(OpenXRWindowsVulkanFrame& frame) {
@@ -796,6 +837,10 @@ public:
             return false;
         }
 
+        if (completion_fence_ != VK_NULL_HANDLE) {
+            destroy_fence_(vk_device_, completion_fence_, nullptr);
+            completion_fence_ = VK_NULL_HANDLE;
+        }
         // A queue-tail fence proved that no bridge command can still reference
         // an acquired image. This also makes a conservatively abandoned image
         // releasable after an earlier submission failure.
@@ -821,6 +866,8 @@ public:
         if (runtime_) runtime_->SetGraphicsQueueGuard(nullptr, nullptr);
         if (hooks_installed_) { aurora_vulkan_win32_configure(nullptr); hooks_installed_ = false; }
         vk_instance_ = VK_NULL_HANDLE;
+        vk_device_ = VK_NULL_HANDLE;
+        get_proc_ = nullptr;
         instance_api_version_ = 0;
         timeline_semaphores_ = false;
         bound_ = false;
@@ -1154,6 +1201,50 @@ private:
         }
     }
 
+    // Without it (other platforms' runtimes wait for the GPU themselves) images are released as soon
+    // as their commands are queued.
+    void CreateCompletionFence(VkDevice device, uint32_t queue_family, uint32_t queue_index) {
+#if defined(__linux__)
+        if (get_proc_ == nullptr) {
+            return;
+        }
+        const auto device_proc = reinterpret_cast<PFN_vkGetDeviceProcAddr>(get_proc_(vk_instance_, "vkGetDeviceProcAddr"));
+        if (device_proc == nullptr) {
+            return;
+        }
+        const auto get_queue = reinterpret_cast<PFN_vkGetDeviceQueue>(device_proc(device, "vkGetDeviceQueue"));
+        const auto create_fence = reinterpret_cast<PFN_vkCreateFence>(device_proc(device, "vkCreateFence"));
+        destroy_fence_ = reinterpret_cast<PFN_vkDestroyFence>(device_proc(device, "vkDestroyFence"));
+        reset_fences_ = reinterpret_cast<PFN_vkResetFences>(device_proc(device, "vkResetFences"));
+        wait_for_fences_ = reinterpret_cast<PFN_vkWaitForFences>(device_proc(device, "vkWaitForFences"));
+        queue_submit_ = reinterpret_cast<PFN_vkQueueSubmit>(device_proc(device, "vkQueueSubmit"));
+        if (!get_queue || !create_fence || !destroy_fence_ || !reset_fences_ || !wait_for_fences_ || !queue_submit_) {
+            return;
+        }
+        vk_device_ = device;
+        get_queue(device, queue_family, queue_index, &vk_queue_);
+        const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (create_fence(device, &info, nullptr, &completion_fence_) != VK_SUCCESS) {
+            completion_fence_ = VK_NULL_HANDLE;
+        }
+#else
+        (void)device; (void)queue_family; (void)queue_index;
+#endif
+    }
+
+    // Signals completion_fence_ once everything queued so far is done. The fence is idle here: the
+    // XR thread waited for it before it asked for the next submission.
+    bool QueueCompletionFence() {
+        if (completion_fence_ == VK_NULL_HANDLE) {
+            return true;
+        }
+        void* const guard = aurora_vulkan_win32_lock_queue();
+        const bool queued = reset_fences_(vk_device_, 1, &completion_fence_) == VK_SUCCESS &&
+                            queue_submit_(vk_queue_, 0, nullptr, completion_fence_) == VK_SUCCESS;
+        aurora_vulkan_win32_unlock_queue(guard);
+        return queued;
+    }
+
     static void OnAuroraSubmitted(uint64_t token, bool success, void* userdata) {
         auto* self = static_cast<Impl*>(userdata);
         if (self == nullptr) {
@@ -1164,6 +1255,7 @@ private:
             if (token != self->awaiting_token_) {
                 return;
             }
+            success = success && self->QueueCompletionFence();
             self->submitted_token_ = token;
             self->submission_success_ = success;
             self->submission_arrived_ = true;
@@ -1193,7 +1285,15 @@ private:
     PFN_xrCreateVulkanInstanceKHR create_instance_ = nullptr;
     PFN_xrCreateVulkanDeviceKHR create_device_ = nullptr;
     PFN_xrGetVulkanGraphicsDevice2KHR get_device_ = nullptr;
+    PFN_vkGetInstanceProcAddr get_proc_ = nullptr;
+    PFN_vkDestroyFence destroy_fence_ = nullptr;
+    PFN_vkResetFences reset_fences_ = nullptr;
+    PFN_vkWaitForFences wait_for_fences_ = nullptr;
+    PFN_vkQueueSubmit queue_submit_ = nullptr;
     VkInstance vk_instance_ = VK_NULL_HANDLE;
+    VkDevice vk_device_ = VK_NULL_HANDLE;
+    VkQueue vk_queue_ = VK_NULL_HANDLE;
+    VkFence completion_fence_ = VK_NULL_HANDLE;
     uint32_t instance_api_version_ = 0;
     bool timeline_semaphores_ = false;
     bool hooks_installed_ = false;
