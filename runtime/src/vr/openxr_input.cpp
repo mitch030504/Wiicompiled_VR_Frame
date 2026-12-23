@@ -9,6 +9,7 @@
 #include <windows.h>
 #endif
 
+#include "vr/openxr_voice.h"
 #include "vr/openxr_input.h"
 #include "physical_wheel.h"
 #include "runtime_config.h"
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iomanip>
 #include <mutex>
 #include <sstream>
 #include <utility>
@@ -38,6 +40,18 @@
 #endif
 #if defined(__linux__)
 #include <time.h>
+#elif defined(__APPLE__)
+#include <time.h>
+#endif
+
+// Where bare hands drive (openxr_hand_tracking.h): the Quest, whose runtime
+// tracks the hands once the controllers are put down, and the Vision Pro,
+// which has nothing but hands. A PC runtime can drive real controllers through
+// simple_controller and synthesize joints for them, so it is left out.
+#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
+#define MKW_BARE_HANDS 1
+#else
+#define MKW_BARE_HANDS 0
 #endif
 
 namespace mkw::vr {
@@ -279,6 +293,7 @@ bool Injected(const char*) { return false; }
 using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const LARGE_INTEGER*, XrTime*);
 #elif defined(__linux__)
 // Desktop Linux (SteamOS on the Steam Frame); Android declares it with its injection above.
+#elif defined(__APPLE__)
 using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const struct timespec*, XrTime*);
 #endif
 #endif
@@ -401,7 +416,7 @@ bool OpenXRInput::CreateActions() {
         const char* localized;
         XrActionType type;
     };
-    const std::array<Spec, 14> specs{{
+    const std::array<Spec, 16> specs{{
         {&m_thumbstick, "thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT},
         {&m_thumbstick_click, "thumbstick_click", "Thumbstick Click", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_trigger, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT},
@@ -409,6 +424,8 @@ bool OpenXRInput::CreateActions() {
         {&m_button_primary, "button_primary", "A / X", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_button_secondary, "button_secondary", "B / Y", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_menu, "menu", "Menu", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_face_x, "face_x", "X", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_face_y, "face_y", "Y", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_up, "dpad_up", "D-pad Up", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_down, "dpad_down", "D-pad Down", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_left, "dpad_left", "D-pad Left", XR_ACTION_TYPE_BOOLEAN_INPUT},
@@ -538,7 +555,8 @@ bool OpenXRInput::SuggestBindings() {
     // The Steam Frame's controllers (XR_VALVE_frame_controller_interaction). Without the profile
     // SteamVR presents them as Touch controllers, which loses the left D-pad. Its left hand has a
     // D-pad where Touch has X and Y, a View button for the menu and a shoulder button, which takes
-    // left Y's place as the settings panel's button. Right X, Y, menu and shoulder stay free.
+    // left Y's place as the settings panel's button. Its right hand has four face buttons and a Menu
+    // button. The right shoulder stays free.
     const auto& extensions = m_runtime->EnabledExtensions();
     if (std::find(extensions.begin(), extensions.end(), "XR_VALVE_frame_controller_interaction") !=
         extensions.end()) {
@@ -554,7 +572,10 @@ bool OpenXRInput::SuggestBindings() {
             {&m_button_primary, "/user/hand/right/input/a/click"},
             {&m_button_secondary, "/user/hand/right/input/b/click"},
             {&m_button_secondary, "/user/hand/left/input/shoulder/click"},
+            {&m_face_x, "/user/hand/right/input/x/click"},
+            {&m_face_y, "/user/hand/right/input/y/click"},
             {&m_menu, "/user/hand/left/input/view/click"},
+            {&m_menu, "/user/hand/right/input/menu/click"},
             {&m_dpad_up, "/user/hand/left/input/dpad_up/click"},
             {&m_dpad_down, "/user/hand/left/input/dpad_down/click"},
             {&m_dpad_left, "/user/hand/left/input/dpad_left/click"},
@@ -671,7 +692,7 @@ void OpenXRInput::LoadInputClock() {
     if (enabled("XR_KHR_win32_convert_performance_counter_time")) {
         m_runtime->GetInstanceProcAddress("xrConvertWin32PerformanceCounterToTimeKHR", &function);
     }
-#elif defined(__linux__)
+#elif defined(__ANDROID__) || defined(__APPLE__)
     if (enabled("XR_KHR_convert_timespec_time")) {
         m_runtime->GetInstanceProcAddress("xrConvertTimespecTimeToTimeKHR", &function);
     }
@@ -697,7 +718,7 @@ XrTime OpenXRInput::InputSampleTime(XrTime predicted_display_time) const {
                                                                                   &counter, &now))) {
         return predicted_display_time;
     }
-#elif defined(__linux__)
+#elif defined(__ANDROID__) || defined(__APPLE__)
     timespec spec{};
     if (clock_gettime(CLOCK_MONOTONIC, &spec) != 0 ||
         XR_FAILED(reinterpret_cast<ConvertNowToXrTime>(m_convert_now_to_xr_time)(m_runtime->Instance(),
@@ -994,6 +1015,7 @@ void OpenXRInput::Destroy() {
     }
     m_thumbstick = m_thumbstick_click = m_trigger = m_squeeze = XR_NULL_HANDLE;
     m_button_primary = m_button_secondary = m_menu = m_haptic = XR_NULL_HANDLE;
+    m_face_x = m_face_y = XR_NULL_HANDLE;
     m_dpad_up = m_dpad_down = m_dpad_left = m_dpad_right = XR_NULL_HANDLE;
     m_gaze_pose = XR_NULL_HANDLE;
     m_gaze_valid = false;
@@ -1115,6 +1137,8 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         inputs.primary = boolean(m_button_primary, hand, &primary_active);
         inputs.secondary = boolean(m_button_secondary, hand, &secondary_active);
         inputs.menu = boolean(m_menu, hand);
+        inputs.face_x = boolean(m_face_x, hand);
+        inputs.face_y = boolean(m_face_y, hand);
         inputs.dpad_up = boolean(m_dpad_up, hand);
         inputs.dpad_down = boolean(m_dpad_down, hand);
         inputs.dpad_left = boolean(m_dpad_left, hand);
@@ -1128,6 +1152,10 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         m_squeeze_active[hand] = squeeze_active;
         select_active[hand] = hand == 1 ? primary_active : secondary_active;
     }
+
+    // Only the Steam Frame's right controller has a menu button for the game; it is the left one's twin.
+    hands[0].menu = hands[0].menu || hands[1].menu;
+    hands[1].menu = false;
 
     PollInjection();
     if (Injected("up")) {
@@ -1149,7 +1177,7 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
     const bool hand_tracking_on = RuntimeConfigFile::VrHandTracking();
     UpdateHandTrackers();
     LocateHands(predicted_display_time, seat);
-#if defined(__ANDROID__)
+#if MKW_BARE_HANDS
     // A bare hand (no controller in it: it drives simple_controller, or the
     // cameras track it): its pinch and menu gesture come from the runtime's
     // recognition, and the menu gesture pauses from either hand.
@@ -1204,28 +1232,35 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
     // While the panel has the controllers, and always when they are nothing to
     // the game, the game sees them idle.
     const bool withheld = panel.withheld || mode == OpenXRControllerMode::None;
+    // Voice chat's optional push-to-talk (F10 > Voice Chat), idle like any game input.
+    OpenXRPublishVoiceButton(!withheld && hands[0].thumbstick_click);
     // Pointer first: the game thread reads it as soon as it sees the panel open.
     PublishSettingsPanel(input_time, settings_panel, panel);
     if (open != was_open) {
         OpenXRSetSettingsPanelOpen(open);
     }
 
-    // A clean right-thumbstick click toggles the first-person camera. It fires
-    // on release, so the two-thumbstick panel chord never toggles it, and
-    // never while the panel has the controllers.
+    // A clean right-thumbstick click switches the race in progress between
+    // first person and the game's camera. It fires on release, so the
+    // two-thumbstick panel chord never switches it, and never while the panel
+    // has the controllers. The tick answers only a click that can switch: not
+    // in menus, during the race's intro, in Flat Screen or without a single
+    // local racer.
     if (m_first_person_click.Update(hands[1].thumbstick_click, hands[0].thumbstick_click,
                                     panel.open || panel.withheld) &&
         RuntimeConfigFile::VrFirstPersonToggleClick()) {
         settings_overlay::RequestFirstPersonToggle();
-        constexpr XrDuration kToggleTickNs = 20'000'000;
-        ApplyHaptic(1, 0.35f, kToggleTickNs);
+        if (MkwVRCameraSwitchAvailable()) {
+            constexpr XrDuration kToggleTickNs = 20'000'000;
+            ApplyHaptic(1, 0.35f, kToggleTickNs);
+        }
     }
 
     // The cockpit's wheel before the game reads the controllers: a held wheel
     // steers through the left stick and keeps its grips from the game.
     UpdateDriving(predicted_display_time, seat, hands, withheld);
 
-#if defined(__ANDROID__)
+#if MKW_BARE_HANDS
     // Bare hands in the cockpit. While one of them holds the wheel it holds the
     // gas and a free hand's pinch uses an item; with none on the wheel (the
     // pause menu, the results, coasting) a right pinch stays A. The game's own
@@ -1294,8 +1329,8 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
 
         pad.buttons[SDL_GAMEPAD_BUTTON_SOUTH] = right.primary || injected("a");
         pad.buttons[SDL_GAMEPAD_BUTTON_EAST] = right.secondary || injected("b");
-        pad.buttons[SDL_GAMEPAD_BUTTON_WEST] = left.primary || injected("x");
-        pad.buttons[SDL_GAMEPAD_BUTTON_NORTH] = left.secondary || injected("y");
+        pad.buttons[SDL_GAMEPAD_BUTTON_WEST] = left.primary || right.face_x || injected("x");
+        pad.buttons[SDL_GAMEPAD_BUTTON_NORTH] = left.secondary || right.face_y || injected("y");
         pad.buttons[SDL_GAMEPAD_BUTTON_START] = left.menu || injected("start");
         pad.buttons[SDL_GAMEPAD_BUTTON_LEFT_STICK] = left.thumbstick_click;
         pad.buttons[SDL_GAMEPAD_BUTTON_RIGHT_STICK] = right.thumbstick_click;
@@ -1488,10 +1523,11 @@ void OpenXRInput::UpdateItemThrow(float dt_seconds, std::array<wii_remote::HandI
         sample.bare = located.bare;
         sample.position = {pose[3], pose[7], pose[11]};
         direction = m_throw.Update(sample, dt_seconds);
-        // A swing with nothing in the hand throws nothing.
+        // A swing with nothing to throw throws nothing: an item in the hand, or
+        // one already out behind or around the kart, which empties the hand.
         if (direction != item_throw::Direction::None) {
             const HeldItem item = MkwVRFirstPersonGetHeldItem();
-            if (!item.valid || item.count == 0) {
+            if (!item.tethered && (!item.valid || item.count == 0)) {
                 direction = item_throw::Direction::None;
             }
         }
@@ -1556,6 +1592,7 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
 
     DrivingSnapshot snapshot{};
     snapshot.cockpit_active = true;
+    snapshot.vehicle_identity = anchor.vehicle_identity;
     snapshot.hand_steering = hand_steering;
     snapshot.bike = anchor.bike;
     // A separate wheel only when asked for and the vehicle's own is not the one
@@ -1590,6 +1627,18 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
 
     constexpr XrSpaceLocationFlags kPoseValid =
         XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+    // The headset in the seated frame, which the character body leans with;
+    // nothing else reads it, so it is only located for the body.
+    XrSpaceLocation head_location{XR_TYPE_SPACE_LOCATION};
+    if (RuntimeConfigFile::VrCharacterBody() &&
+        XR_SUCCEEDED(xrLocateSpace(m_runtime->ViewSpace(), m_runtime->AppSpace(), display_time, &head_location)) &&
+        (head_location.locationFlags & kPoseValid) == kPoseValid) {
+        const auto& pose = head_location.pose;
+        snapshot.head_tracked = true;
+        snapshot.seat_from_head = driving::SeatFromApp(seat, {pose.position.x, pose.position.y, pose.position.z},
+                                                       {pose.orientation.x, pose.orientation.y,
+                                                        pose.orientation.z, pose.orientation.w});
+    }
     const bool hand_tracking_on = RuntimeConfigFile::VrHandTracking();
     // The wheel's own tracking grace (SteeringWheel::Update clamps it the same way).
     const float grace = driving::IsFinite(tuning.trackingGrace) ? std::clamp(tuning.trackingGrace, 0.05f, 0.5f)
@@ -1636,9 +1685,19 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
         const auto item_hand = RuntimeConfigFile::VrCockpitItemHand();
         const bool displays_item = item_hand == (hand == 0 ? "left" : "right");
         out.tracked = (hand_steering || displays_item) && (tracked || joints);
+        // Shown or not, a located controller grip is what the character
+        // body's arm reaches for, and a bare hand's palm in the grip's axes:
+        // the character's own hand then follows the tracked hand, and the
+        // cockpit draws no mesh over a hand the character draws.
+        out.grip_valid = tracked;
         out.held = false;
         out.squeeze = squeeze;
         out.seat_from_grip = seat_from_grip;
+        if (bare && joints) {
+            out.grip_valid = true;
+            out.seat_from_grip =
+                hand_tracking::GripFromPalm(m_joint_frame.seat_from_joint[hand][hand_tracking::kPalm], hand);
+        }
         out.joints_valid = joints;
         out.bare = bare;
         out.source = located.source;
@@ -1676,6 +1735,26 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
     }
     m_wheel_held = wheel.held;
     snapshot.held = wheel.held;
+#if defined(MKW_PLATFORM_VISIONOS)
+    // What the bare hands read as, once a second while one is in the cockpit:
+    // the headset panel's readout for a console, where the grasp thresholds
+    // and the pinch are tuned when the panel cannot be opened by hand. Not on
+    // the Quest, whose race logs nothing periodic and whose panel shows this.
+    if ((snapshot.hands[0].bare || snapshot.hands[1].bare) &&
+        (m_bare_logged_at == 0 || display_time - m_bare_logged_at >= 1'000'000'000)) {
+        m_bare_logged_at = display_time;
+        std::ostringstream message;
+        message << "OpenXR bare hands:";
+        for (uint32_t hand = 0; hand < kHands; ++hand) {
+            const DrivingHand& state = snapshot.hands[hand];
+            message << (hand == 0 ? " left " : " | right ") << (state.bare ? "bare" : "-")
+                    << " grasp=" << std::fixed << std::setprecision(2) << state.grasp
+                    << (state.held ? " holding" : "") << (state.pinch ? " pinch" : "");
+        }
+        message << " | steering=" << std::setprecision(2) << wheel.steering;
+        Log(OpenXRLogLevel::Info, message.str());
+    }
+#endif
     driving::ApplyHandSteering(hands, wheel);
     const float max_angle = driving::MaxWheelAngle(anchor.bike, tuning);
     if (hardware_wheel) {
@@ -1683,7 +1762,8 @@ void OpenXRInput::UpdateDriving(XrTime display_time, const driving::SeatFrame& s
         // The hardware wheel is already smooth; follow it directly.
         snapshot.visual_angle = m_wheel_visual.Update(true, snapshot.steering_input * max_angle, 0.0f, max_angle, dt);
     } else {
-        snapshot.steering_input = withheld ? 0.0f : hands[0].stick_x;
+        snapshot.steering_input =
+            driving::SteeringShown(anchor.steering_valid, anchor.steering, hands[0].stick_x, withheld);
         snapshot.visual_angle = m_wheel_visual.Update(wheel.held[0] || wheel.held[1], wheel.visualAngle,
                                                       snapshot.steering_input, max_angle, dt);
     }

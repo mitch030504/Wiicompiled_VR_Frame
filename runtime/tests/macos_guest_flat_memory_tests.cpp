@@ -5,6 +5,11 @@
 #include <stdexcept>
 #include <unistd.h>
 
+// The fault handler asks memory.cpp for these; the test has no deferred reads.
+namespace MemoryInline {
+bool ResolveDeferredReads(uint32_t, size_t) { return false; }
+} // namespace MemoryInline
+
 int main() {
     GuestFlat::Initialize({
         {0x00000000u, 0x4000u, GuestFlat::Backing::Mem1},

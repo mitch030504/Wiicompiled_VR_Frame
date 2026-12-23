@@ -61,7 +61,7 @@ struct OpenXRPointerScreen {
 // None: the virtual joystick is unplugged, so the controllers hold no port and
 // another controller (a desktop gamepad, a Bluetooth remote) plays in their
 // place. The game sees them idle, the way it does while the settings panel has
-// them; they still open the panel and toggle the first-person camera.
+// them; they still open the panel and switch the race's camera.
 //
 // Both are bound for the Oculus Touch profile; khr/simple_controller gets
 // select/menu and the poses so an unknown runtime still offers something.
@@ -87,8 +87,9 @@ struct OpenXRPointerScreen {
 // gesture, so the manifest's hand-tracking permission changes nothing for
 // players who leave it off.
 //
-// A right-thumbstick click on its own toggles the first-person camera, as its
-// F10 checkbox does (first_person_toggle_click).
+// A right-thumbstick click on its own switches the race in progress between
+// first person and the game's camera, as F10 > Camera > This race does
+// (first_person_toggle_click).
 //
 // Left Y (both thumbsticks clicked together as a gamepad) opens the in-headset
 // settings panel (openxr_settings_panel.h). While it is open, and until every
@@ -206,6 +207,8 @@ private:
     XrAction m_button_secondary = XR_NULL_HANDLE; // B / Y
     XrAction m_menu = XR_NULL_HANDLE;
     // The Steam Frame's left D-pad (valve/frame_controller_valve); Touch has none.
+    XrAction m_face_x = XR_NULL_HANDLE; // the Steam Frame's right X and Y
+    XrAction m_face_y = XR_NULL_HANDLE;
     XrAction m_dpad_up = XR_NULL_HANDLE;
     XrAction m_dpad_down = XR_NULL_HANDLE;
     XrAction m_dpad_left = XR_NULL_HANDLE;
@@ -286,6 +289,7 @@ private:
     // from this input time (0 when none is playing).
     hand_tracking::FlickDetector m_flick;
     XrTime m_flick_start = 0;
+    XrTime m_bare_logged_at = 0; // the last bare-hands readout in the log
     bool m_injected_flick_held = false;
     // Throwing the held item.
     item_throw::ThrowDetector m_throw;

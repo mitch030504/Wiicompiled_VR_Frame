@@ -4,6 +4,7 @@
 
 #include <aurora/aurora.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 
@@ -33,6 +34,10 @@ void OpenXRShutdownBeforeAurora() noexcept;
 // aurora_end_frame_tagged() seals the current frame. No-op unless the pacing
 // thread has fallen back to desktop rendering.
 void OpenXRServiceProducerFrameBoundary() noexcept;
+
+// How much later (or earlier) the game's next retrace should come to stay in step with the headset
+// (vr/retrace_phase_lock.h). Each value is handed out once; zero while no eyes are being shown.
+std::chrono::nanoseconds OpenXRTakeRetraceNudge() noexcept;
 
 bool OpenXRIsRunning() noexcept;
 
@@ -96,6 +101,8 @@ OpenXREyeResolution OpenXRGetEyeResolution(float scale) noexcept;
 // Live scene interpolation at the headset's own display deadlines.
 // 0 = Off, 1 = Auto, otherwise 72/90/120 as a rendering-rate ceiling.
 void OpenXRSetFrameInterpolationFps(uint32_t target) noexcept;
+// [vr] refresh_rate, applied live: 0 is the rate the session started at.
+void OpenXRSetDisplayRefreshRate(uint32_t hz) noexcept;
 bool OpenXRFrameInterpolationAvailable() noexcept;
 
 // This session started with XR_EXT_hand_tracking, so [vr] hand_tracking applies

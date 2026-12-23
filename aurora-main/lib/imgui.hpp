@@ -23,10 +23,15 @@ void new_frame(const AuroraWindowSize& size) noexcept;
 void render_frame_data() noexcept;
 void render(const wgpu::RenderPassEncoder& pass) noexcept;
 
-// The headset panel as aurora_imgui_set_stereo_overlay last set it.
+// The headset panel as aurora_imgui_set_stereo_overlay last set it: a copy the sealed frame keeps.
 struct StereoOverlay {
-  ImDrawData* drawData = nullptr;
+  std::shared_ptr<ImDrawData> drawData;
   float widthFraction = 0.f;
+  // aurora_imgui_set_stereo_badge.
+  std::shared_ptr<ImDrawData> badgeDrawData;
+  float badgeWidthFraction = 0.f;
+  float badgeCenterX = 0.f;
+  float badgeCenterY = 0.f;
 };
 StereoOverlay latch_stereo_overlay() noexcept;
 // Renders another context's draw data with this context's backend. The backend keeps one projection

@@ -2,11 +2,14 @@
 
 #include "vr/mkw_vr_instrumentation.h"
 
+#include "guest_abi/guest_region.h"
 #include "memory.h"
 #include "ppc_runtime.h"
 #include "runtime_log.h"
 #include "vr/mkw_vr_first_person.h"
+#include "vr/mkw_vr_player.h"
 #include "vr/mkw_vr_policy.h"
+#include <aurora/gfx.h>
 
 #include <algorithm>
 #include <array>
@@ -18,14 +21,16 @@ extern "C" int g_gxFrameCount;
 namespace mkw::vr {
 namespace {
 
-constexpr uint32_t kRaceSceneOnEnter = 0x80553C50u;
-constexpr uint32_t kRaceSceneOnExit = 0x805549B0u;
-constexpr uint32_t kRaceCameraUpdate = 0x805A21D0u;
-constexpr uint32_t kScnMgrRaceDraw = 0x805B1CD8u;
+// Observer targets by PAL identity; MkwVRObserveTranslatedFunctionEntry receives the running
+// region's address. Each projects/*/recomp.yml declares them under entry_observer.
+const uint32_t kRaceSceneOnEnter = MKW_GADDR(80553C50);
+const uint32_t kRaceSceneOnExit = MKW_GADDR(805549B0);
+const uint32_t kRaceCameraUpdate = MKW_GADDR(805A21D0);
+const uint32_t kScnMgrRaceDraw = MKW_GADDR(805B1CD8);
 // PAL RMCP01 RaceScene::GetScreenCount (0x80554F68) reads the active
 // RaceScene pointer from this SDA-backed slot, then returns byte 0x25. Keep
 // this synchronized with projects/mkwii/MAP.txt and the generated function.
-constexpr uint32_t kRaceSceneInstanceAddress = 0x809BD728u;
+const uint32_t kRaceSceneInstanceAddress = MKW_GADDR(809BD728);
 constexpr uint32_t kRaceSceneScreenCountOffset = 0x25u;
 
 struct InstrumentationState {
@@ -117,6 +122,7 @@ void PublishRaceScene(uint64_t frame, uint32_t local_players) noexcept {
     scene.mode = VRSceneMode::Race;
     scene.local_player_count = local_players;
     scene.guest_frame_index = frame;
+    scene.local_human = detail::RaceHasLocalHuman<Memory>();
     MkwVRPolicyPublishScene(scene);
 }
 
@@ -139,6 +145,16 @@ void PublishObservedCamera(uint64_t frame, uint32_t address) noexcept {
 
 } // namespace
 
+void MkwVRFirstPersonUpdateForCurrentFrame() noexcept {
+    const uint64_t frame = GuestFrame();
+    // The same frame index and camera the ScnMgrRace::Draw observer below
+    // passes, so its own Update call for the frame finds it already latched.
+    const uint32_t camera = FirstCamera(frame);
+    if (camera != 0) {
+        MkwVRFirstPersonUpdate(frame, camera, false);
+    }
+}
+
 void MkwVRInstrumentationInitialize() noexcept {
     MkwVRPolicySetAvailableBindings(
         MkwVRBindingSceneState | MkwVRBindingRaceCamera |
@@ -151,29 +167,25 @@ extern "C" void MkwVRObserveTranslatedFunctionEntry(uint32_t address,
                                                       const CpuContext* context) noexcept {
     using namespace mkw::vr;
     const uint64_t frame = GuestFrame();
-    switch (address) {
-    case kRaceSceneOnEnter: {
+    if (address == kRaceSceneOnEnter) {
         {
             std::lock_guard lock(g_instrumentation_mutex);
             g_instrumentation = {};
             g_instrumentation.guest_frame = frame;
         }
         PublishRaceScene(frame, 0);
+        MkwVRPolicyNoteRaceEntered();
         MkwVRPolicyInvalidateRaceCamera();
         MkwVRFirstPersonReset();
         RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] entered RaceScene at frame " << frame
                                << std::endl;
-        break;
-    }
-    case kRaceCameraUpdate: {
+    } else if (address == kRaceCameraUpdate) {
         const uint32_t camera_address = context != nullptr ? context->gpr[3] : 0;
         ObserveCamera(frame, camera_address);
         if (camera_address == FirstCamera(frame)) {
             PublishObservedCamera(frame, camera_address);
         }
-        break;
-    }
-    case kScnMgrRaceDraw: {
+    } else if (address == kScnMgrRaceDraw) {
         // RaceCamera objects are not a player-count source: the game may update
         // additional cameras for transitions and effects. Use the same exact
         // screen count as RaceScene::GetScreenCount, while retaining the camera
@@ -182,24 +194,22 @@ extern "C" void MkwVRObserveTranslatedFunctionEntry(uint32_t address,
         const uint32_t screen_count = RaceScreenCount();
         LogRaceEvidenceIfChanged(frame, screen_count, camera_count);
         PublishRaceScene(frame, screen_count);
+        MkwVRFirstPersonObserveRaceScreens(screen_count);
         // Every kart and camera has been updated for this frame and none of
         // the frame's draws have been issued yet, so the values behind these
         // pointers are exactly the ones those draws will use.
         MkwVRFirstPersonUpdate(frame, FirstCamera(frame));
-        break;
-    }
-    case kRaceSceneOnExit: {
+    } else if (address == kRaceSceneOnExit) {
         MkwVRSceneObservation scene{};
         scene.mode = VRSceneMode::Other;
         scene.guest_frame_index = frame;
         MkwVRPolicyPublishScene(scene);
         MkwVRPolicyInvalidateRaceCamera();
         MkwVRFirstPersonReset();
+        // The course and its karts go with the race: the resolved display lists
+        // the geometry cache kept for them are released at the next frame begin.
+        aurora_request_geometry_cache_clear();
         RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] exited RaceScene at frame " << frame
                                << std::endl;
-        break;
-    }
-    default:
-        break;
     }
 }

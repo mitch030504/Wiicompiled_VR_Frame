@@ -71,14 +71,15 @@ The runtime's Riivolution patch handling is a port of Dolphin's
 (both marked `SPDX-License-Identifier: GPL-2.0-or-later`).
 Source: <https://github.com/dolphin-emu/dolphin>
 
-### heurazy's mario-kart-wii-VR-port - GPL-3.0-or-later
+### heurazy's mario-kart-wii-VR-port and Wiicompiled VR PLUS - GPL-3.0-or-later
 
-- Source: <https://github.com/heurazy/mario-kart-wii-VR-port>
+- Source: <https://github.com/heurazy/mario-kart-wii-VR-port> and
+  <https://github.com/heurazy/Wiicompiled_VR-PLUS>
 - Author: heurazy
 - License: GNU General Public License v3.0 or later, the same license as WiiCompiled.
 
-The VR cockpit's steering wheel and hand steering are ported from this project: the grab-and-turn
-model (`runtime/include/vr/steering_wheel.h`), the native wheel vertex rotation
+The VR cockpit's steering wheel and hand steering are ported from mario-kart-wii-VR-port: the
+grab-and-turn model (`runtime/include/vr/steering_wheel.h`), the native wheel vertex rotation
 (`runtime/include/vr/native_wheel_mesh.h`), the level seat (`runtime/include/vr/cockpit_stabilizer.h`),
 the runtime hand-mesh loader (`runtime/include/vr/openxr_hand_mesh.h`), the per-draw substitution
 (`aurora-main/include/aurora/native_wheel_match.hpp`, `aurora-main/lib/gx/native_wheel.hpp`), the
@@ -88,6 +89,27 @@ wheel geometry and guest reads in `runtime/src/vr/mkw_vr_first_person.cpp` and
 (`runtime/include/physical_wheel.h`, `runtime/src/physical_wheel.cpp` and their test). The files
 carry that attribution in their headers.
 
+The cockpit's character body and the camera modes are ported from heurazy's later fork of this
+project, Wiicompiled VR PLUS (<https://github.com/heurazy/Wiicompiled_VR-PLUS>, also
+GPL-3.0-or-later): the body IK math and rig classification (`runtime/include/vr/body_ik.h`), the 24
+palm profiles from its calibration workshop (`runtime/include/vr/body_hand_profiles.h`), the
+`ScnRoot::CalcView` wrapper that poses the driver (`runtime/src/vr/character_body_ik.inl`), the
+camera modes (`runtime/include/vr/vr_controls.h`), the Bullet Bill flag read
+(`runtime/include/vr/mkw_vr_player.h`) and their tests.
+
+### MKW-VoiceChat - GPL-3.0
+
+- Source: <https://github.com/zurasaaa/MKW-VoiceChat> (version 0.14.8)
+- Author: zurasaaa
+- License: GNU General Public License v3.0, the license of WiiCompiled.
+
+Voice chat (`docs/voice-chat.md`) speaks MKW-VoiceChat's protocol, and its voice engine is ported
+from it: the audio engine, processing chain, Opus codec wrapper, adaptive jitter buffer, WebRTC
+peer transport, signaling client and voice client in `runtime/voicechat/core`, and the packet,
+ICE bundle and signaling formats in `runtime/voicechat/proto`. The room reads in
+`runtime/include/voicechat/voice_room_mkw.h` use the RKNet offsets its runtime bridge reads. The
+files carry that attribution in their headers. The RNNoise compatibility header
+`runtime/voicechat/third_party/rnnoise/os_support.h` is the same shim MKW-VoiceChat vendors.
 ### Mozilla CA certificate bundle - MPL-2.0
 
 The root certificates Mbed TLS verifies servers against on Linux, macOS and Android
@@ -145,7 +167,8 @@ Source: <https://github.com/higan-emu/libco>. Full license text:
 ## Fetched at build time and redistributed in release builds
 
 These are pinned in `aurora-main/extern/CMakeLists.txt`, `aurora-main/CMakeLists.txt`,
-`aurora-main/cmake/AuroraDawnProvider.cmake`, and (for Mbed TLS) `runtime/CMakeLists.txt`. They are
+`aurora-main/cmake/AuroraDawnProvider.cmake`, (for Mbed TLS) `runtime/CMakeLists.txt`, and (for
+voice chat) `runtime/cmake/VoiceChat.cmake`. They are
 not stored in this repository; the build downloads them - each fetch is pinned to an exact version
 with a checked SHA-256 - and links or redistributes the resulting binaries. Their license texts are
 included in the installer's `licenses/` folder. The Windows installer bundles the pinned source
@@ -154,6 +177,13 @@ trees themselves (fetched by `Launcher/Prepare-Dependencies.ps1`) so end-user bu
 | Component | Version | License | Upstream |
 | --- | --- | --- | --- |
 | Mbed TLS | 3.6.7 | Apache-2.0 / GPL-2.0-or-later | <https://github.com/Mbed-TLS/mbedtls> |
+| Opus (voice chat) | 1.6.1 | BSD-3-Clause | <https://github.com/xiph/opus> |
+| RNNoise and its v0.2 model (voice chat) | 0.2, model 0b50c45 | BSD-3-Clause | <https://github.com/xiph/rnnoise> |
+| miniaudio (voice chat) | 0.11.25 | Public domain (Unlicense) or MIT-0 | <https://github.com/mackron/miniaudio> |
+| libdatachannel (voice chat) | 0.24.5 | **MPL-2.0** - see below | <https://github.com/paullouisageneau/libdatachannel> |
+| libjuice (voice chat) | 1.7.2 | **MPL-2.0** - see below | <https://github.com/paullouisageneau/libjuice> |
+| usrsctp (voice chat) | commit fec583d | BSD-3-Clause | <https://github.com/sctplab/usrsctp> |
+| plog (voice chat) | commit 94899e0 | MIT | <https://github.com/SergiusTheBest/plog> |
 | Dawn (WebGPU) | `v20260603.191052` prebuilt | BSD-3-Clause | <https://dawn.googlesource.com/dawn> |
 | Tint (part of Dawn) | with Dawn | BSD-3-Clause | <https://dawn.googlesource.com/dawn> |
 | DirectXShaderCompiler (`dxcompiler.dll`) | with Dawn | NCSA / University of Illinois Open Source | <https://github.com/microsoft/DirectXShaderCompiler> |
@@ -162,7 +192,7 @@ trees themselves (fetched by `Launcher/Prepare-Dependencies.ps1`) so end-user bu
 | Abseil | LTS 20240722.0 | Apache-2.0 | <https://github.com/abseil/abseil-cpp> |
 | Dear ImGui | 1.91.9b-docking | MIT | <https://github.com/ocornut/imgui> |
 | {fmt} | 11.1.4 | MIT | <https://github.com/fmtlib/fmt> |
-| xxHash | 0.8.3 | BSD-2-Clause | <https://github.com/Cyan4973/xxHash> |
+| xxHash | 0.8.4 | BSD-2-Clause | <https://github.com/Cyan4973/xxHash> |
 | zlib | 1.3.2 | zlib | <https://github.com/madler/zlib> |
 | libpng | 1.6.58 | PNG Reference Library License v2 | <https://github.com/pnggroup/libpng> |
 | FreeType | 2.14.3 | **FreeType License (FTL)** - see below | <https://freetype.org/> |
@@ -207,6 +237,11 @@ and in the toolchain's `llvm/licenses/`).
 libiconv is LGPL-licensed and ships as the unmodified shared library `libiconv.so`, which can be
 replaced; its complete corresponding source is available from the Termux package repository and
 from GNU, and this project will supply it on request for the version shipped.
+
+libdatachannel and libjuice are under the Mozilla Public License 2.0, a file-level copyleft that
+allows linking into this GPL-3.0 program. They are built unmodified from the pinned upstream
+archives, and their complete source is the one the installer ships under
+`BuildWorkspace\Dependencies` (and the upstream tags above).
 
 ### Dual-licensed components - elections made by this project
 

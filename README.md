@@ -16,13 +16,13 @@ Nothing is emulated: your own disc is translated to C++, compiled for the Frame'
 and drawn through SteamVR.
 
 > [!IMPORTANT]
-> This project contains no Nintendo code, assets or game data. You need your own dump of the PAL
+> This project contains no Nintendo code, assets or game data. You need your own dump of the
 > disc. The game is built from it on your own machine, and nothing is uploaded or shared.
 
 > [!WARNING]
 > **Beta.** It plays on the Steam Frame at the panels' full 2160x2160 per eye, at 120 Hz, with the
-> Frame's controllers and foveation that follows your eyes. Some images still double in races and
-> on the HUD (see [Known issues](#known-issues)).
+> Frame's controllers and foveation that follows your eyes. Images doubled in races and on the HUD in
+> earlier betas; whether that is gone still has to be confirmed (see [Known issues](#known-issues)).
 
 **Contents:** [Quick start](#quick-start) · [Updating](#updating) ·
 [Recommended settings](#recommended-settings) · [Controls](#controls) ·
@@ -55,7 +55,8 @@ Later builds reuse what the first one built, so updates usually take minutes.
 
 - a Steam Frame with Developer Mode on (Steam Settings → System → Enable Developer Mode, then set a
   user password);
-- your own clean PAL `RMCP01` disc of Mario Kart Wii, as an ISO, WBFS, RVZ, WIA, CISO, GCZ or NFS
+- your own clean disc of Mario Kart Wii: European (`RMCP01`), American (`RMCE01`) or Japanese
+  (`RMCJ01`), as an ISO, WBFS, RVZ, WIA, CISO, GCZ or NFS
   image, inside a `.zip` or `.7z` if you like, or as an extracted folder;
 - about 20 GB free where the build goes (`~/wiicompiled-frame`, or another folder with
   `--work-dir`);
@@ -113,7 +114,8 @@ curl -fsSL https://raw.githubusercontent.com/mitch030504/Wiicompiled_VR_Frame/op
 
 The script reads the format from the file's contents, so a renamed file works too.
 
-The script checks that the disc is PAL `RMCP01` before building, and stops on any other. If it
+The script checks that the disc is a clean copy of one of those releases before building, and stops
+on any other. If it
 stops for any reason, the same command picks up where it left off. From a PC, it asks for the
 Frame's password when it gets there. Steam must be running on the Frame for the last step, adding
 the game to the library.
@@ -140,6 +142,14 @@ without them, the script says how to add it yourself.
 
 Start **WiiCompiled** from your library in the headset. Press the left shoulder button for the
 settings panel, and set the [recommended settings](#recommended-settings) on its **VR** tab.
+
+### Voice chat
+
+In Retro Rewind's online rooms you can talk to the other players, on the Frame, the Quest and the PC,
+including people using [MKW-VoiceChat](https://github.com/zurasaaa/MKW-VoiceChat). It is off until you
+turn it on in the settings panel's Voice tab, which first explains what it shares: voice goes straight
+between players, so they can see each other's IP address. More in
+[docs/voice-chat.md](docs/voice-chat.md).
 
 ## Updating
 
@@ -185,8 +195,8 @@ on the Frame. Quit the game before editing the file, since the game saves its se
 
 | Setting | Value | Why |
 | --- | --- | --- |
-| `[vr] render_scale` | `1.25` | 1.25 times SteamVR's recommended 1728x1728 is the panels' native 2160x2160, which the Frame renders in 9 to 11 ms a frame with medium foveation. |
-| `[vr] foveation` | `medium` (default) | `off` shades every pixel and costs the most. See [Known issues](#known-issues) if images double. |
+| `[vr] render_scale` | `1.0` | SteamVR's recommended size, which was the panels' own 2160x2160 in December 2026 and takes 8 to 10 ms of GPU time a frame. The default, `0.8`, takes 1 to 2 ms less. The log's `Stereo eye replay targets` line shows the size you get; use `1.25` if it says 1728x1728 at `1.0`. |
+| `[vr] foveation` | `medium` (default) | `off` shades every pixel, at 1 to 2 ms more a frame. Restart the game after switching it on or off. See [Known issues](#known-issues) if images double. |
 | `[vr] repeat_frames` | `true` (default) | Without it SteamVR halves the game's rate and fills in refreshes itself. |
 | `[vr] frame_interpolation_fps` | `0` (default) | In-between frames need 120 eye pairs a second, which made things worse on the Frame. |
 | `[vr] adaptive_resolution` | `false` (default) | Experimental and not yet tried in a race on the Frame. When on, races drop to as little as 70% of `render_scale` while frames fall behind 60 FPS, and climb back once they keep up. |
@@ -204,19 +214,22 @@ The Frame's controllers have their own bindings, so the left D-pad works:
 | Right B | C (look behind) | East (B) |
 | Right trigger | B | Right trigger |
 | Right stick up / down | 1 / 2 | Right stick |
-| Left View | + (pause) | Start |
+| Left View, right Menu | + (pause) | Start |
 | Left shoulder | Settings panel | North (Y) |
 | Left D-pad | Wii Remote D-pad | D-pad |
 | Left stick, left trigger | Nunchuk stick, Z | Left stick, left trigger |
 | Grips, stick clicks, motion, aim | as on Quest Touch ([`OPENXR.md`](OPENXR.md), Controllers) | as on Touch |
-| Right X, Y, menu and shoulder | unbound | unbound |
+| Right X, Y | unbound | West (X, look behind), North (Y) |
+| Right shoulder | unbound | unbound |
 
 ## Known issues
 
-- **Doubled images** in races and on the HUD, worst while racing and sometimes in one eye only.
-  Foveation is the main suspect: the Frame's graphics driver draws the outer areas at lower
-  resolution and scales them up, and each eye's foveation follows its own gaze. Try foveation
-  **Off** if it bothers you, and report whether it helped.
+- **Doubled images** in races and on the HUD, sometimes in one eye only. frame-beta-5 fixes two likely
+  causes, eyes shown before they were finished and frames shown for an uneven number of refreshes,
+  but nobody has confirmed the result in the headset yet. If you still see it, try foveation **Off**,
+  restart the game, and report whether it helped.
+- **Untested so far:** American and Japanese discs, voice chat with other players on the Frame, and
+  the right controller's X, Y and Menu buttons.
 - **Foveation follows the right eye less well** than the left. Eyes converging on near things (the
   HUD screen, the cockpit) are not yet corrected for.
 - **VR frame interpolation** is not recommended on the Frame.
@@ -417,6 +430,9 @@ Copying under a new name and moving it into place works even while the game is o
   which is why the patched Dawn is built once on your machine (`Launcher/build-dawn-linux.sh`).
 - **Headset only.** The game draws no desktop window, and is compiled for the Frame's Cortex-X4
   cores (`-mcpu=cortex-x4`).
+- **The fast cores.** SteamOS starts programs on the five cores it shares with head tracking. The
+  game moves itself to the other three (5-7), the fastest one included. In a CPU-driven race that
+  took the frames held for exactly two refreshes from 74 % to 99 %.
 - **Tuned for ARM64.** The Frame's kernel uses 4 KiB memory pages, so the Steam Frame build skips
   the page-size check on every translated memory access; it checks once at startup and refuses to
   start if the size is ever different. Audio mixing uses NEON.
@@ -424,11 +440,17 @@ Copying under a new name and moving it into place works even while the game is o
   ran it at half rate and filled every other refresh itself, even with Motion Smoothing off. With
   `[vr] repeat_frames`, the pacing thread waits for the next frame until 1.5 ms before SteamVR's
   next wake, then submits the last frame again with the head pose it was drawn for, and SteamVR
-  turns it to the current pose.
+  turns it to the current pose. The game's clock is nudged by up to 40 µs a frame to stay in step
+  with the display, so every frame is held for two refreshes and never one or three.
 - **Eye-tracked foveation.** `XR_EXT_eye_gaze_interaction` gives the gaze, and Aurora picks a
   fragment density map centred on it, snapped to cells of about 3 degrees
   (`aurora-main/lib/gfx/foveation.hpp`), keeping up to 128 per eye. Each map has its own memory
   block, since sharing blocks crashed the game when a race restarted.
+- **Both eyes in one pass.** With `[vr] multiview` (on by default) a race frame is recorded once and
+  drawn into both eyes together.
+- **Eyes shown only when finished.** Each eye goes to SteamVR once the GPU has completed it, checked
+  with a fence; before, it was handed over as soon as the work was queued. The game starts on the
+  next frame meanwhile.
 - **120 Hz.** `[vr] refresh_rate` (120 on the Frame by default, `0` keeps the headset's own) is
   requested through `XR_FB_display_refresh_rate`. SteamVR only offers the rate set in its own
   settings.
@@ -473,7 +495,9 @@ No. The game is built from your own disc, and anything built from it can't be sh
 is a one-time cost on your machine, and updates only rebuild what changed.
 
 **Which version of the game works?**
-Clean PAL `RMCP01` only. Other regions and modified discs are rejected.
+The European (`RMCP01`), American (`RMCE01`) and Japanese (`RMCJ01`) discs, unmodified. The Korean one
+and modified discs are rejected. Only the European one has been played on a Frame so far, so reports
+about the other two are welcome.
 
 **Why not install the Quest app on the Frame?**
 The Frame runs Android apps in Lepton, whose graphics driver can't pass images between the two GPU

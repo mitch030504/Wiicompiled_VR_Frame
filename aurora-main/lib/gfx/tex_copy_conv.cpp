@@ -423,7 +423,8 @@ static wgpu::Sampler g_nearestSampler;
 static wgpu::Sampler g_linearSampler;
 static absl::flat_hash_map<GXTexFmt, wgpu::RenderPipeline> g_pipelines;
 static absl::flat_hash_map<wgpu::TextureFormat, wgpu::RenderPipeline> g_blitPipelines;
-static wgpu::RenderPipeline g_quest1BlitPipeline;
+// The Quest 1 stand-ins for the blit and for RGB5A3 conversion (quest1_simple_blit), per destination format as well.
+static absl::flat_hash_map<wgpu::TextureFormat, wgpu::RenderPipeline> g_quest1BlitPipelines;
 
 static bool quest1_simple_blit() noexcept {
 #if defined(__ANDROID__)
@@ -435,6 +436,16 @@ static bool quest1_simple_blit() noexcept {
 #else
   return false;
 #endif
+}
+
+// The blit pipeline writing the request's destination format.
+static const wgpu::RenderPipeline& blit_pipeline(const ConvRequest& req) {
+  const auto& pipelines = quest1_simple_blit() ? g_quest1BlitPipelines : g_blitPipelines;
+  const auto it = pipelines.find(req.dst->format);
+  if (it == pipelines.end()) {
+    Log.fatal("Unsupported blit destination format {}", static_cast<int>(req.dst->format));
+  }
+  return it->second;
 }
 
 static wgpu::RenderPipeline create_pipeline(const ConvPipeline& conv, const std::string_view shaderPreamble,
@@ -550,17 +561,20 @@ void initialize() {
   g_depthBindGroupLayout = g_device.CreateBindGroupLayout(&depthBindGroupLayoutDescriptor);
 
   // Native RAM readback uses RGBA even when the EFB/surface uses BGRA.
-  // Build both variants here; frame workers only read the completed map.
+  // Build both variants here; frame workers only read the completed map. The surface's own format, which every blit
+  // used before, is built too should it be neither.
   for (const auto format : {wgpu::TextureFormat::RGBA8Unorm, wgpu::TextureFormat::BGRA8Unorm,
                             webgpu::g_graphicsConfig.surfaceConfiguration.format}) {
-    if (format != wgpu::TextureFormat::Undefined && !g_blitPipelines.contains(format)) {
-      g_blitPipelines[format] = create_pipeline({GX_TF_RGBA8, FragPassthrough, format, "TexCopyConv Blit"},
-                                                ShaderPreamble, g_bindGroupLayout);
+    if (g_blitPipelines.contains(format)) {
+      continue;
+    }
+    g_blitPipelines[format] = create_pipeline(
+        {GX_TF_RGBA8, FragPassthrough, format, "TexCopyConv Blit"}, ShaderPreamble, g_bindGroupLayout);
+    if (quest1_simple_blit()) {
+      g_quest1BlitPipelines[format] = create_pipeline({GX_TF_RGBA8, {}, format, "Quest 1 Simple TexCopy Blit"},
+                                                      SimpleBlitShader, g_bindGroupLayout);
     }
   }
-  g_quest1BlitPipeline = create_pipeline(
-      {GX_TF_RGBA8, {}, webgpu::g_graphicsConfig.surfaceConfiguration.format, "Quest 1 Simple TexCopy Blit"},
-      SimpleBlitShader, g_bindGroupLayout);
   for (const auto& conv : ConvPipelines) {
     g_pipelines[conv.fmt] = create_pipeline(conv, ShaderPreamble, g_bindGroupLayout);
     if (conv.outputFormat != to_wgpu(conv.fmt)) {
@@ -592,7 +606,7 @@ void initialize() {
 void shutdown() {
   g_pipelines.clear();
   g_blitPipelines.clear();
-  g_quest1BlitPipeline = {};
+  g_quest1BlitPipelines.clear();
   g_bindGroupLayout = {};
   g_depthBindGroupLayout = {};
   g_nearestSampler = {};
@@ -673,7 +687,7 @@ void run(const wgpu::CommandEncoder& cmd, const ConvRequest& req) {
     // Adreno 540 miscompiles their quantizing conversion shader just like the
     // filtered display-copy shader, leaving the preview panels black. Preserve
     // the RGBA source directly; only the Wii-era RGB5A3 quantization is lost.
-    execute(cmd, req, g_quest1BlitPipeline);
+    execute(cmd, req, blit_pipeline(req));
     return;
   }
   const auto it = g_pipelines.find(req.fmt);
@@ -683,16 +697,6 @@ void run(const wgpu::CommandEncoder& cmd, const ConvRequest& req) {
   execute(cmd, req, it->second);
 }
 
-void blit(const wgpu::CommandEncoder& cmd, const ConvRequest& req) {
-  if (quest1_simple_blit()) {
-    execute(cmd, req, g_quest1BlitPipeline);
-    return;
-  }
-  const auto it = g_blitPipelines.find(req.dst->format);
-  if (it == g_blitPipelines.end()) {
-    Log.fatal("Unsupported blit destination format {}", static_cast<int>(req.dst->format));
-  }
-  execute(cmd, req, it->second);
-}
+void blit(const wgpu::CommandEncoder& cmd, const ConvRequest& req) { execute(cmd, req, blit_pipeline(req)); }
 
 } // namespace aurora::gfx::tex_copy_conv

@@ -17,7 +17,7 @@ in [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md).
   renderer.
 - **[WiiCompiled OpenXR VR](https://github.com/iChris4/Wiicompiled_VR)** by iChris4: the OpenXR VR
   renderer, the Quest app, the headset settings panel, foveation and the first-person cockpit. This
-  fork contains all of its `openxr-work` branch up to 2026-10-01.
+  fork contains all of its `openxr-work` branch up to commit `df362e0` (merged 2026-12-23).
 - **[mario-kart-wii-VR-port](https://github.com/heurazy/mario-kart-wii-VR-port)** by heurazy: the
   cockpit's turning steering wheel, hand steering and USB wheel support, which came in through
   WiiCompiled OpenXR VR.
@@ -73,6 +73,11 @@ this fork's line split from it:
   integrates with, and the model for how the install script fetches Retro Rewind.
 - **[Frame Control](https://github.com/saphid/frame-control)** by saphid: installing the game into
   the Frame's Steam library, and its notes on how the Frame's software fits together.
+- **[PrimedGun](https://github.com/Nobbie248/PrimedGun)**: its Steam Frame work (pull request 41)
+  reported that SteamVR shows an eye on release whether or not the GPU has finished it, and that direct
+  drawing suits the Frame's driver. Both were followed up here; no code was taken.
+- **[MKW-VoiceChat](https://github.com/zurasaaa/MKW-VoiceChat)**: the voice protocol the room voice
+  chat is compatible with.
 - **Inkwreck**: the logo.
 - Everyone in the static recompilation community.
 

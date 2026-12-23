@@ -48,7 +48,7 @@ if (_aurora_dawn_provider STREQUAL "auto")
     set(_has_package TRUE)
   elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|aarch64)$")
     set(_has_package TRUE)
-  elseif (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|x86_64)$")
+  elseif (APPLE AND (CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|x86_64)$" OR CMAKE_OSX_ARCHITECTURES MATCHES "^(arm64|x86_64)$"))
     set(_has_package TRUE)
   elseif (CMAKE_SYSTEM_NAME STREQUAL "Android" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(_has_package TRUE)
@@ -103,7 +103,7 @@ if (_aurora_dawn_provider STREQUAL "vendor")
     include(FetchContent)
     FetchContent_Declare(dawn
       URL "https://github.com/google/dawn/archive/refs/tags/${AURORA_DAWN_VERSION}.tar.gz"
-      DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+      DOWNLOAD_EXTRACT_TIMESTAMP FALSE
       EXCLUDE_FROM_ALL
     )
     FetchContent_MakeAvailable(dawn)
@@ -145,6 +145,10 @@ elseif (_aurora_dawn_provider STREQUAL "package")
   if (NOT AURORA_DAWN_PACKAGE_URL)
     string(TOLOWER "${CMAKE_SYSTEM_NAME}" _dawn_system)
     string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _dawn_arch)
+    if (APPLE AND CMAKE_OSX_ARCHITECTURES)
+      list(GET CMAKE_OSX_ARCHITECTURES 0 _dawn_osx_arch)
+      string(TOLOWER "${_dawn_osx_arch}" _dawn_arch)
+    endif ()
     if (_dawn_system STREQUAL "windows")
       if (_dawn_arch STREQUAL "x86_64")
         set(_dawn_arch "amd64")
@@ -200,7 +204,7 @@ elseif (_aurora_dawn_provider STREQUAL "package")
   FetchContent_Declare(dawn_prebuilt
     URL "${AURORA_DAWN_PACKAGE_URL}"
     ${_dawn_prebuilt_hash_argument}
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    DOWNLOAD_EXTRACT_TIMESTAMP FALSE
   )
   FetchContent_MakeAvailable(dawn_prebuilt)
 
@@ -275,8 +279,15 @@ elseif (_aurora_dawn_provider STREQUAL "package")
   # The Vulkan hook ABI (include/aurora/dawn_vulkan_abi.h) is the other half: a package built by
   # Launcher/build-dawn-linux.sh carries it, and the Linux OpenXR backend needs it.
   set(AURORA_DAWN_FDM_ABI 0 PARENT_SCOPE)
-  set(AURORA_DAWN_VULKAN_HOOKS_ABI 0 PARENT_SCOPE)
+  # The same package exports the Vulkan entry points of include/aurora/dawn_vulkan_abi.h, which
+  # the Quest's direct presentation calls (lib/webgpu/vulkan_direct_interop.cpp).
+  set(AURORA_DAWN_VULKAN_ABI 0 PARENT_SCOPE)
+  # The Apple Vision Pro's package (visionos/Build-VisionOSDawn.sh) carries the Metal patch's
+  # rasterization rate map ABI instead (include/aurora/dawn_rrm_abi.h).
+  set(AURORA_DAWN_RRM_ABI 0 PARENT_SCOPE)
   if (EXISTS "${_dawn_pkg_dir}/aurora-dawn.json")
+    # A rebuilt package (a new ABI version) must reconfigure, or the compile definitions below go stale.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_dawn_pkg_dir}/aurora-dawn.json")
     file(READ "${_dawn_pkg_dir}/aurora-dawn.json" _aurora_dawn_manifest)
     string(JSON _aurora_dawn_fdm_abi ERROR_VARIABLE _aurora_dawn_manifest_error
       GET "${_aurora_dawn_manifest}" AuroraFdmAbi)
@@ -287,8 +298,14 @@ elseif (_aurora_dawn_provider STREQUAL "package")
     string(JSON _aurora_dawn_vulkan_abi ERROR_VARIABLE _aurora_dawn_manifest_error
       GET "${_aurora_dawn_manifest}" AuroraVulkanAbi)
     if (NOT _aurora_dawn_manifest_error AND _aurora_dawn_vulkan_abi GREATER 0)
-      set(AURORA_DAWN_VULKAN_HOOKS_ABI ${_aurora_dawn_vulkan_abi} PARENT_SCOPE)
-      message(STATUS "aurora: Dawn package carries the Vulkan hook ABI ${_aurora_dawn_vulkan_abi}")
+      set(AURORA_DAWN_VULKAN_ABI ${_aurora_dawn_vulkan_abi} PARENT_SCOPE)
+      message(STATUS "aurora: Dawn package carries the Vulkan interop ABI ${_aurora_dawn_vulkan_abi}")
+    endif ()
+    string(JSON _aurora_dawn_rrm_abi ERROR_VARIABLE _aurora_dawn_manifest_error
+      GET "${_aurora_dawn_manifest}" AuroraRrmAbi)
+    if (NOT _aurora_dawn_manifest_error AND _aurora_dawn_rrm_abi GREATER 0)
+      set(AURORA_DAWN_RRM_ABI ${_aurora_dawn_rrm_abi} PARENT_SCOPE)
+      message(STATUS "aurora: Dawn package carries the rasterization rate map ABI ${_aurora_dawn_rrm_abi}")
     endif ()
   endif ()
 

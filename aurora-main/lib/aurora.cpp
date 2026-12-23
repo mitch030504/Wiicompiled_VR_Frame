@@ -1,9 +1,13 @@
 #include <aurora/aurora.h>
+#include <aurora/eye_trace.h>
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
 #include "gfx/efb_ram_copy.hpp"
 #include "gfx/foveation.hpp"
+#include "gfx/geometry_buffer.hpp"
+#include "gx/geometry_cache.hpp"
+#include "gfx/stereo_multiview.hpp"
 #include "gfx/stereo_replay.hpp"
 #include "gx/fifo.hpp"
 #include "gx/shader_info.hpp"
@@ -15,6 +19,8 @@
 #include "stereo_overlay.hpp"
 #include "webgpu/fdm.hpp"
 #include "webgpu/gpu.hpp"
+#include "webgpu/rrm.hpp"
+#include "webgpu/metalfx.hpp"
 #include <webgpu/webgpu_cpp.h>
 #endif
 
@@ -33,6 +39,9 @@
 #if defined(__ANDROID__)
 #include <pthread.h>
 #include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
 #endif
 #include "system_info.hpp"
 #include "tracy/Tracy.hpp"
@@ -81,6 +90,9 @@ std::atomic<AuroraFrameLogCallback> g_frameLogCallback{nullptr};
 std::atomic<uint64_t> g_presentScheduleBaseNanos{0};
 std::atomic<uint64_t> g_presentScheduleIntervalNanos{0};
 std::atomic_bool g_stereoMotionLogging{false};
+std::atomic<bool> g_metalfxRequested{false};
+std::atomic<bool> g_metalfxSupported{false};
+std::atomic<AuroraMetalFXStatus> g_metalfxStatus{AURORA_METALFX_DISABLED};
 
 namespace {
 Module Log("aurora");
@@ -102,6 +114,11 @@ struct StereoSinkRegistration {
 std::mutex g_stereoRegistrationMutex;
 StereoProviderRegistration g_stereoProvider;
 std::atomic_bool g_stereoProviderActive{false};
+// Apple Vision Pro (aurora_set_stereo_display_active, aurora_set_display_layer_visible): the
+// headset is presenting, and the app's window hosting the display layer is on screen. Nothing is
+// presented to the layer before the app says it is shown.
+std::atomic_bool g_stereoDisplayActive{false};
+std::atomic_bool g_displayLayerVisible{false};
 #ifdef AURORA_ENABLE_GX
 StereoSinkRegistration g_stereoSink;
 #endif
@@ -281,7 +298,7 @@ bool begin_frame_impl(bool pumpEvents, ImGuiFramePolicy imguiPolicy = ImGuiFrame
                       bool* imguiNewFrameOwed = nullptr) noexcept;
 bool begin_frame_render_state_impl(ImGuiFramePolicy imguiPolicy, bool* imguiNewFrameOwed) noexcept;
 void end_frame_impl(bool pumpEvents, bool drainFifo, uint64_t contentTag, const StereoSceneAnchor& sceneAnchor,
-                    imgui::HostFramePtr hostImGuiFrame) noexcept;
+                    imgui::HostFramePtr hostImGuiFrame);
 
 // The two publication points of a frame-worker cycle, cleared together under `mutex`. Sealed:
 // producer-shared renderer state is free again. Done: slots encoded, presented, ImGui restarted.
@@ -316,15 +333,64 @@ FrameWorkerState g_frameWorker;
 // The worker's Linux thread id, published for the host's scheduling hints (Android).
 std::atomic<uint32_t> g_frameWorkerNativeThreadId{0};
 
+uint64_t steady_now_ns() noexcept {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+          .count());
+}
+
+void atomic_max(std::atomic<uint64_t>& target, uint64_t value) noexcept {
+  uint64_t current = target.load(std::memory_order_relaxed);
+  while (current < value && !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {
+  }
+}
+
+// What a headset image waited on before the worker rendered it, for the [vr-worker] line logged
+// with [vr-motion]: the worker finishing a game frame's cycle (or waking), the renderer lock
+// (which a GX drain holds for its whole chunk), and the render itself. Maxima per log window.
+struct WorkerTimings {
+  // When the newest headset packet woke the worker; 0 once the worker has taken it.
+  std::atomic<uint64_t> notifiedNs{0};
+  // The longest a GX drain (gx::process) held the renderer lock: the producer's side.
+  std::atomic<uint64_t> gxLockHoldMaxNs{0};
+  // The worker's own, read and cleared on the worker.
+  uint32_t images = 0;
+  uint32_t imagesLate = 0; // taken more than 5 ms after their packet
+  uint64_t imageWakeMaxNs = 0;
+  uint64_t imageLockWaitMaxNs = 0;
+  uint64_t imageRenderMaxNs = 0;
+  uint32_t cycles = 0;
+  uint32_t cyclesLong = 0; // over 5 ms, during which no headset image can start
+  uint64_t cycleMaxNs = 0;
+  // The longest cycle's stages.
+  uint64_t cycleSealNs = 0;
+  uint64_t cyclePermitNs = 0;
+  uint64_t cyclePrepareNs = 0;
+  uint64_t cycleEncodeNs = 0;
+  // When scenes were sealed, relative to the retrace boundary they belong to (negative: before
+  // it): the earliest and the latest. Scene playback tolerates a spread of a third of a display
+  // period at 100 Hz, half of one at 90 Hz (stereo_interpolation.hpp).
+  int64_t sealOffsetMinNs = std::numeric_limits<int64_t>::max();
+  int64_t sealOffsetMaxNs = std::numeric_limits<int64_t>::min();
+};
+WorkerTimings g_workerTimings;
+constexpr uint64_t kWorkerLateNs = 5'000'000;
+
+// The headset image's wait for its packet to be taken: set by the worker as it takes a stereo-only
+// wake, consumed by run_retained_stereo_frame.
+uint64_t g_pendingImageWakeNs = 0;
+
 bool frame_worker_requested() noexcept {
 #ifdef AURORA_ENABLE_GX
   static const bool enabled = [] {
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !TARGET_OS_VISION
     // ImGui's SDL backend may raise an SDL window from ImGui::NewFrame(). On
     // macOS that reaches AppKit, whose window operations are main-thread-only;
     // doing it on the frame worker terminates the process with EXC_BREAKPOINT.
     // Keep all SDL/ImGui work on the calling thread until the worker no longer
-    // owns frame preparation on Apple platforms.
+    // owns frame preparation on Apple platforms. Apple Vision Pro is exempt: its
+    // SDL window is the offscreen driver's, which has no AppKit or UIKit behind
+    // it, and the headset's pacing (VR interpolation above all) wants the worker.
     return false;
 #endif
 #if defined(_WIN32)
@@ -390,6 +456,10 @@ void frame_worker_main() noexcept {
         break;
       }
       stereoOnly = !g_frameWorker.jobPending;
+      if (g_frameWorker.stereoPending) {
+        const uint64_t notified = g_workerTimings.notifiedNs.exchange(0, std::memory_order_relaxed);
+        g_pendingImageWakeNs = stereoOnly && notified != 0 ? steady_now_ns() - notified : 0;
+      }
       g_frameWorker.stereoPending = false;
       if (stereoOnly)
         g_frameWorker.ready.store(false, std::memory_order_release);
@@ -641,10 +711,28 @@ struct StereoEyeTarget {
   std::vector<EyeDensityMap> densityMaps;
   uint64_t boundDensityMap = 0;
   uint64_t densityUses = 0;
+  // The Apple Vision Pro's foveated eyes: a second view of `color`, which the patched Dawn draws
+  // through each frame's rasterization rate map (webgpu/rrm.hpp). `color` itself is never bound, so
+  // the uniform paths (the virtual screen, the immersive window) are untouched.
+  wgpu::TextureView rateMapView;
 
   const webgpu::TextureWithSampler& output() const noexcept { return resolvedColor.texture ? resolvedColor : color; }
 };
 std::array<StereoEyeTarget, AURORA_STEREO_EYE_COUNT> g_stereoEyeTargets;
+// Both eyes as the two layers of one texture (gfx/stereo_multiview.hpp): g_stereoEyeTargets then hold
+// its per-layer views, and the multiview pass renders through these views of both layers.
+struct MultiviewEyeTargets {
+  bool active = false;
+  wgpu::Texture color;
+  wgpu::Texture depth;
+  wgpu::TextureView colorView;
+  wgpu::TextureView depthView;
+  // Foveation: a second view of both layers, bound to a two-layer density map, one layer per eye.
+  wgpu::TextureView foveatedView;
+  uint64_t densityMap = 0;
+  std::array<int32_t, 11> densityKey{};
+};
+MultiviewEyeTargets g_multiviewEyeTargets;
 stereo::MirrorState g_stereoMirrorState;
 
 // A map's binding holds the foveated view, and with it the eye texture, until it is released.
@@ -657,6 +745,11 @@ void release_eye_density_map(StereoEyeTarget& target) noexcept {
   target.densityMaps.clear();
   target.boundDensityMap = 0;
   target.densityBase = {};
+  // Likewise a rate map's binding holds its view.
+  if (target.rateMapView) {
+    webgpu::rrm::bind(target.rateMapView, nullptr, 0, 0);
+    target.rateMapView = {};
+  }
 }
 
 // The eye targets outlive a frame, so the mirror samples them through a bind
@@ -669,7 +762,88 @@ wgpu::BindGroup stereo_eye_copy_bind_group(uint32_t eyeIndex) {
   return target.copyBindGroup;
 }
 
+void release_multiview_eye_targets() noexcept {
+  if (!g_multiviewEyeTargets.active) {
+    return;
+  }
+  if (g_multiviewEyeTargets.densityMap != 0) {
+    webgpu::fdm::release_map(g_multiviewEyeTargets.densityMap);
+  }
+  g_multiviewEyeTargets = {};
+  for (auto& target : g_stereoEyeTargets) {
+    target = {};
+  }
+}
+
+// The eye targets as the two layers of one colour and one depth texture (gfx/stereo_multiview.hpp).
+void ensure_multiview_eye_targets(uint32_t width, uint32_t height) {
+  auto& shared = g_multiviewEyeTargets;
+  const auto format = webgpu::g_graphicsConfig.surfaceConfiguration.format;
+  const auto& left = g_stereoEyeTargets[0];
+  if (shared.active && left.color.texture && left.requestedWidth == width && left.requestedHeight == height &&
+      left.colorFormat == format) {
+    return;
+  }
+  release_multiview_eye_targets();
+  for (auto& target : g_stereoEyeTargets) {
+    release_eye_density_map(target);
+    target = {};
+  }
+  const auto layered = webgpu::create_layered_render_texture(width, height, AURORA_STEREO_EYE_COUNT);
+  const wgpu::Extent3D layerSize{layered.size.width, layered.size.height, 1};
+  shared.color = layered.texture;
+  shared.colorView = layered.view;
+  const wgpu::TextureDescriptor depthDescriptor{
+      .label = "Stereo eye depth (multiview)",
+      .usage = wgpu::TextureUsage::RenderAttachment,
+      .dimension = wgpu::TextureDimension::e2D,
+      .size = {layerSize.width, layerSize.height, AURORA_STEREO_EYE_COUNT},
+      .format = wgpu::TextureFormat::Depth24PlusStencil8,
+      .mipLevelCount = 1,
+      .sampleCount = 1,
+  };
+  shared.depth = g_device.CreateTexture(&depthDescriptor);
+  const wgpu::TextureViewDescriptor depthArrayDescriptor{
+      .label = "Stereo eye depth (multiview)",
+      .dimension = wgpu::TextureViewDimension::e2DArray,
+      .arrayLayerCount = AURORA_STEREO_EYE_COUNT,
+  };
+  shared.depthView = shared.depth.CreateView(&depthArrayDescriptor);
+  const auto layer_view = [](const wgpu::Texture& texture, uint32_t layer, const char* label) {
+    const wgpu::TextureViewDescriptor descriptor{
+        .label = label,
+        .dimension = wgpu::TextureViewDimension::e2D,
+        .baseArrayLayer = layer,
+        .arrayLayerCount = 1,
+    };
+    return texture.CreateView(&descriptor);
+  };
+  for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
+    auto& target = g_stereoEyeTargets[eye];
+    target.color = webgpu::TextureWithSampler{
+        .texture = shared.color,
+        .view = layer_view(shared.color, eye, eye == 0 ? "Stereo left eye layer" : "Stereo right eye layer"),
+        .size = layerSize,
+        .format = format,
+        .sampler = layered.sampler,
+    };
+    target.depth.texture = shared.depth;
+    target.depth.view = layer_view(shared.depth, eye, eye == 0 ? "Stereo left eye depth" : "Stereo right eye depth");
+    target.depth.size = layerSize;
+    target.depth.format = wgpu::TextureFormat::Depth24PlusStencil8;
+    target.requestedWidth = width;
+    target.requestedHeight = height;
+    target.samples = 1;
+    target.colorFormat = format;
+    target.depthFormat = target.depth.format;
+  }
+  shared.active = true;
+  Log.info("Stereo eye replay targets {}x{}, both eyes as layers (multiview)", layerSize.width, layerSize.height);
+}
+
 void ensure_stereo_eye_target(uint32_t eyeIndex, uint32_t width, uint32_t height) {
+  // Separate targets again after multiview: the shared texture's views would pass the check below.
+  release_multiview_eye_targets();
   auto& target = g_stereoEyeTargets[eyeIndex];
   const uint32_t samples = webgpu::g_graphicsConfig.msaaSamples;
   if (target.color.texture && target.requestedWidth == width && target.requestedHeight == height &&
@@ -705,6 +879,59 @@ void ensure_stereo_eye_target(uint32_t eyeIndex, uint32_t width, uint32_t height
   target.samples = samples;
   target.colorFormat = target.color.format;
   target.depthFormat = target.depth.format;
+}
+
+// The Apple Vision Pro's foveated eyes: when the host gave this eye's target of frameToken a
+// rasterization rate map (a foveated layer, aurora/metal_interop.h), the eye is drawn through it in
+// the map's logical screen, into the top-left physical size of its texture. Otherwise it stays
+// uniform. The binding is taken again when the eye is encoded (gfx::render_stereo_eye).
+void attach_eye_rate_map(uint32_t eyeIndex, uint64_t frameToken, gfx::ReplayTarget& replayTarget) {
+  auto& target = g_stereoEyeTargets[eyeIndex];
+  stereo::EyeRateMap map;
+  if (target.samples > 1 || !webgpu::rrm::available() ||
+      !stereo::pending_eye_rate_map(frameToken, eyeIndex, map)) {
+    return;
+  }
+  const auto& size = target.color.size;
+  static bool refusalLogged = false;
+  if (map.physicalWidth > size.width || map.physicalHeight > size.height) {
+    if (!std::exchange(refusalLogged, true)) {
+      Log.error("{} eye: its {}x{} texture cannot hold the rate map's {}x{} physical size; drawing it uniform",
+                eyeIndex == 0 ? "Left" : "Right", size.width, size.height, map.physicalWidth, map.physicalHeight);
+    }
+    return;
+  }
+  if (!target.rateMapView) {
+    const wgpu::TextureViewDescriptor descriptor{
+        .label = eyeIndex == 0 ? "Rate-mapped left eye" : "Rate-mapped right eye",
+        .usage = wgpu::TextureUsage::RenderAttachment,
+    };
+    target.rateMapView = target.color.texture.CreateView(&descriptor);
+  }
+  if (!webgpu::rrm::bind(target.rateMapView, map.map.get(), map.logicalWidth, map.logicalHeight)) {
+    if (!std::exchange(refusalLogged, true)) {
+      Log.error("{} eye: Dawn refused its rate map ({}x{} in {}x{} of a {}x{} texture); drawing it uniform",
+                eyeIndex == 0 ? "Left" : "Right", map.logicalWidth, map.logicalHeight, map.physicalWidth,
+                map.physicalHeight, size.width, size.height);
+    }
+    return;
+  }
+  // Logged when the sizes change, at most once a second: a new render quality eases in over many
+  // frames.
+  static std::array<std::array<uint32_t, 4>, AURORA_STEREO_EYE_COUNT> logged{};
+  static std::array<uint64_t, AURORA_STEREO_EYE_COUNT> loggedAt{};
+  const std::array<uint32_t, 4> sizes{map.logicalWidth, map.logicalHeight, map.physicalWidth, map.physicalHeight};
+  const uint64_t now = steady_now_ns();
+  if (logged[eyeIndex] != sizes && (loggedAt[eyeIndex] == 0 || now - loggedAt[eyeIndex] >= 1'000'000'000ull)) {
+    logged[eyeIndex] = sizes;
+    loggedAt[eyeIndex] = now;
+    Log.info("{} eye drawn through rate maps: a {}x{} logical screen in {}x{} of its {}x{} texture",
+             eyeIndex == 0 ? "Left" : "Right", map.logicalWidth, map.logicalHeight, map.physicalWidth,
+             map.physicalHeight, size.width, size.height);
+  }
+  replayTarget.colorView = target.rateMapView;
+  replayTarget.size = {map.logicalWidth, map.logicalHeight, 1};
+  replayTarget.rateMap = std::move(map.map);
 }
 
 // The view an immersive eye's passes render through while foveated, or none. The eye's fragment
@@ -775,7 +1002,7 @@ wgpu::TextureView foveated_eye_view(uint32_t eyeIndex, const AuroraStereoEye& in
                           forward ? gfx::foveation::Gaze{}
                                   : gfx::foveation::cell_gaze(width, height, texel, fov, cell));
     EyeDensityMap created{.cell = cell, .forward = forward};
-    created.map = webgpu::fdm::create_map(map.width, map.height, map.rg8.data());
+    created.map = webgpu::fdm::create_map(map.width, map.height, 1, map.rg8.data());
     static constexpr std::array<const char*, gfx::foveation::kLevelCount> kLevelNames{"off", "low", "medium", "high"};
     if (created.map == 0) {
       Log.warn("{} eye foveation {}: the {}x{} density map could not be created", eyeIndex == 0 ? "Left" : "Right",
@@ -800,6 +1027,68 @@ wgpu::TextureView foveated_eye_view(uint32_t eyeIndex, const AuroraStereoEye& in
     }
   }
   return target.boundDensityMap != 0 ? target.foveatedView : wgpu::TextureView{};
+}
+
+// The foveated view of both layers under multiview, bound to a two-layer density map (one layer per eye,
+// each built for that eye's field of view), or none; rebuilt as foveated_eye_view's.
+wgpu::TextureView foveated_multiview_view(const AuroraStereoFrame& input) {
+  auto& shared = g_multiviewEyeTargets;
+  const auto level = static_cast<gfx::foveation::Level>(gfx::get_stereo_foveation());
+  if (!shared.active || level == gfx::foveation::Level::Off || !webgpu::fdm::available()) {
+    return {};
+  }
+  const auto& size = g_stereoEyeTargets[0].color.size;
+  const auto hundredths = [](float value) { return static_cast<int32_t>(std::lround(value * 100.0f)); };
+  std::array<gfx::foveation::EyeFov, AURORA_STEREO_EYE_COUNT> fovs{};
+  std::array<int32_t, 11> key{static_cast<int32_t>(size.width), static_cast<int32_t>(size.height),
+                              static_cast<int32_t>(level)};
+  for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
+    fovs[eye] = gfx::foveation::fov_from_projection(input.eyes[eye].projection);
+    key[3 + eye * 4 + 0] = hundredths(fovs[eye].tanLeft);
+    key[3 + eye * 4 + 1] = hundredths(fovs[eye].tanRight);
+    key[3 + eye * 4 + 2] = hundredths(fovs[eye].tanDown);
+    key[3 + eye * 4 + 3] = hundredths(fovs[eye].tanUp);
+  }
+  if (key != shared.densityKey) {
+    if (shared.densityMap != 0) {
+      webgpu::fdm::release_map(shared.densityMap);
+      shared.densityMap = 0;
+    }
+    shared.densityKey = key;
+    if (!shared.foveatedView) {
+      const wgpu::TextureViewDescriptor descriptor{
+          .label = "Foveated eyes (multiview)",
+          .dimension = wgpu::TextureViewDimension::e2DArray,
+          .arrayLayerCount = AURORA_STEREO_EYE_COUNT,
+          .usage = wgpu::TextureUsage::RenderAttachment,
+      };
+      shared.foveatedView = shared.color.CreateView(&descriptor);
+    }
+    std::array<gfx::foveation::Map, AURORA_STEREO_EYE_COUNT> maps;
+    std::vector<uint8_t> layers;
+    for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
+      gfx::foveation::build(size.width, size.height, webgpu::fdm::texel_size(), fovs[eye], level, maps[eye]);
+      layers.insert(layers.end(), maps[eye].rg8.begin(), maps[eye].rg8.end());
+    }
+    if (maps[0].width == maps[1].width && maps[0].height == maps[1].height) {
+      shared.densityMap =
+          webgpu::fdm::create_map(maps[0].width, maps[0].height, AURORA_STEREO_EYE_COUNT, layers.data());
+    }
+    if (shared.densityMap != 0 && !webgpu::fdm::bind(shared.foveatedView, shared.densityMap)) {
+      webgpu::fdm::release_map(shared.densityMap);
+      shared.densityMap = 0;
+    }
+    static constexpr std::array<const char*, gfx::foveation::kLevelCount> kLevelNames{"off", "low", "medium", "high"};
+    if (shared.densityMap != 0) {
+      Log.info("Multiview eye foveation {}: {}x{} density map, two layers, {} pixels per texel",
+               kLevelNames[static_cast<uint32_t>(level)], maps[0].width, maps[0].height, webgpu::fdm::texel_size());
+    } else {
+      Log.warn("Multiview eye foveation {}: the {}x{} two-layer density map could not be created",
+               kLevelNames[static_cast<uint32_t>(level)], maps[0].width, maps[0].height);
+    }
+  }
+  return shared.densityMap != 0 && webgpu::fdm::map_ready(shared.densityMap) ? shared.foveatedView
+                                                                            : wgpu::TextureView{};
 }
 
 std::optional<AuroraStereoFrame> request_stereo_frame(uint32_t logicalFrame, uint64_t contentTag) noexcept {
@@ -899,6 +1188,11 @@ gfx::StereoReplayFrame make_stereo_replay_frame(const AuroraStereoFrame& input, 
   gfx::StereoReplayFrame replay{};
   replay.cockpit = input.cockpit;
   replay.cockpitItem = sceneAnchor.cockpitItem;
+  // The hands the character body drew in this sealed frame, not in whichever
+  // guest frame is current when the packet was built.
+  for (uint32_t side = 0; side < 2; ++side) {
+    replay.cockpit.hands[side].characterHand = ((sceneAnchor.cockpitItem.characterHands >> side) & 1u) != 0;
+  }
   replay.window = input.mode == AURORA_STEREO_FRAME_IMMERSIVE_REPLAY && input.window;
   // The sealed guest frame owns its scale. The packet may have been sampled
   // just before a change of scale (a character swap, a lightning strike), so
@@ -909,8 +1203,22 @@ gfx::StereoReplayFrame make_stereo_replay_frame(const AuroraStereoFrame& input, 
                               ? frameUnits / input.cockpit.unitsPerMeter
                               : 1.f;
   replay.cockpit.unitsPerMeter = frameUnits;
+  // Both eyes in one pass over two-layer targets when the device, the host and the eyes allow it.
+  replay.multiview =
+      gfx::stereo_multiview::usable(input.eyes[0].width, input.eyes[0].height, input.eyes[1].width,
+                                    input.eyes[1].height, webgpu::g_graphicsConfig.msaaSamples);
+  if (replay.multiview) {
+    ensure_multiview_eye_targets(input.eyes[0].width, input.eyes[0].height);
+    replay.multiviewColorView = g_multiviewEyeTargets.colorView;
+    replay.multiviewDepthView = g_multiviewEyeTargets.depthView;
+    if (input.mode == AURORA_STEREO_FRAME_IMMERSIVE_REPLAY && !input.window) {
+      replay.multiviewFoveatedColorView = foveated_multiview_view(input);
+    }
+  }
   for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
-    ensure_stereo_eye_target(eye, input.eyes[eye].width, input.eyes[eye].height);
+    if (!replay.multiview) {
+      ensure_stereo_eye_target(eye, input.eyes[eye].width, input.eyes[eye].height);
+    }
     const auto& owned = g_stereoEyeTargets[eye];
     const auto& output = owned.output();
     auto& view = replay.eyes[eye];
@@ -927,9 +1235,10 @@ gfx::StereoReplayFrame make_stereo_replay_frame(const AuroraStereoFrame& input, 
     };
     // Not the immersive window's eyes: the host may aim them through the window, whose field of
     // view then changes with every head movement and would rebuild the density map each frame.
-    if (input.mode == AURORA_STEREO_FRAME_IMMERSIVE_REPLAY && !input.window) {
+    if (!replay.multiview && input.mode == AURORA_STEREO_FRAME_IMMERSIVE_REPLAY && !input.window) {
       view.target.foveatedColorView =
           foveated_eye_view(eye, input.eyes[eye], input.gazeValid ? input.gaze[eye] : nullptr);
+      attach_eye_rate_map(eye, input.frameToken, view.target);
     }
     std::memcpy(&view.projection, input.eyes[eye].projection, sizeof(view.projection));
     std::memcpy(&view.viewFromCenter, input.eyes[eye].viewFromCenter, sizeof(view.viewFromCenter));
@@ -952,6 +1261,13 @@ gfx::StereoReplayFrame make_stereo_replay_frame(const AuroraStereoFrame& input, 
                                      : mirroredFromCenter;
   }
   return replay;
+}
+
+// The view an immersive eye was drawn through, which the overlays then go into: the rate-mapped one
+// (attach_eye_rate_map), whose passes draw in the map's logical screen, or the eye's output.
+const wgpu::TextureView& drawn_eye_view(const gfx::StereoReplayFrame& replay, uint32_t eye) {
+  const auto& target = replay.eyes[eye].target;
+  return target.rateMap ? target.colorView : g_stereoEyeTargets[eye].output().view;
 }
 
 void encode_virtual_screen_eye(wgpu::CommandEncoder& encoder, const webgpu::PresentSource& source, uint32_t eyeIndex) {
@@ -990,8 +1306,11 @@ struct PendingStereoSink {
   void* userdata = nullptr;
 };
 
+// `replay` is the immersive replay the eyes were just drawn from, if any: it says which were drawn
+// through a rate map.
 std::optional<PendingStereoSink> run_stereo_sink(wgpu::CommandEncoder& encoder, uint64_t frameToken,
-                                                 uint32_t logicalFrame, AuroraStereoFrameMode mode) noexcept {
+                                                 uint32_t logicalFrame, AuroraStereoFrameMode mode,
+                                                 const gfx::StereoReplayFrame* replay) noexcept {
   StereoSinkRegistration registration;
   {
     std::lock_guard lock(g_stereoRegistrationMutex);
@@ -1006,6 +1325,8 @@ std::optional<PendingStereoSink> run_stereo_sink(wgpu::CommandEncoder& encoder, 
       .logicalFrame = logicalFrame,
       .mode = mode,
   };
+  eye_trace::line("sink", "%llu,%u,%u", static_cast<unsigned long long>(frameToken), logicalFrame,
+                  static_cast<uint32_t>(mode));
   for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
     const auto& output = g_stereoEyeTargets[eye].output();
     frame.eyes[eye] = {
@@ -1013,6 +1334,9 @@ std::optional<PendingStereoSink> run_stereo_sink(wgpu::CommandEncoder& encoder, 
         .view = &output.view,
         .size = output.size,
         .format = output.format,
+        .layer = g_multiviewEyeTargets.active ? eye : 0u,
+        .rateMapped = mode == AURORA_STEREO_FRAME_IMMERSIVE_REPLAY && replay != nullptr &&
+                      static_cast<bool>(replay->eyes[eye].target.rateMap),
     };
   }
   if (!registration.callback(encoder, frame, registration.userdata)) {
@@ -1043,10 +1367,12 @@ struct PendingFrameCapture {
 };
 
 std::optional<PendingFrameCapture> encode_frame_capture(const wgpu::CommandEncoder& encoder,
-                                                        const webgpu::PresentSource& source) {
+                                                        const webgpu::PresentSource& source, bool sourceComplete) {
   const uint32_t requestedFrame = g_captureFrame.load(std::memory_order_acquire);
   const uint32_t currentFrame = gfx::current_frame();
-  if (requestedFrame == UINT32_MAX || currentFrame < requestedFrame)
+  // A request stored after this frame's native render was cut short would read an older display
+  // copy: leave it pending, and the next frame reports it missed.
+  if (requestedFrame == UINT32_MAX || currentFrame < requestedFrame || !sourceComplete)
     return std::nullopt;
   g_captureFrame.store(UINT32_MAX, std::memory_order_release);
   if (currentFrame != requestedFrame) {
@@ -1301,10 +1627,15 @@ AuroraInfo initialize(int argc, char* argv[], const AuroraConfig& config) noexce
   ASSERT(window::create_renderer(), "Failed to initialize SDL renderer: {}", SDL_GetError());
 #endif
 
-  window::show_window();
+  if (!g_config.startHidden) {
+    window::show_window();
+  }
 
 #ifdef AURORA_ENABLE_GX
   gfx::initialize();
+
+  g_metalfxSupported.store(webgpu::metalfx::supported(g_device, webgpu::g_backendType));
+  g_metalfxStatus.store(AURORA_METALFX_DISABLED);
 
   imgui::create_context();
 #endif
@@ -1397,6 +1728,10 @@ struct PresentationJob {
   bool duplicated = false;
   // Whole display periods the group slid forward at encode time (late group).
   uint32_t slidPeriods = 0;
+  // headset_owns_display() as the group was encoded: the snapshot was cleared for the headset, or
+  // holds the image the window shows. Presenting decides from the same answer, so a change of
+  // display between the two never puts a cleared image in the window.
+  bool headsetOwnsDisplay = false;
 };
 
 std::array<std::vector<std::shared_ptr<PresentationImage>>, gx::MaxInterpolatedFrames + 1> g_presentationImagePools;
@@ -1433,15 +1768,84 @@ std::shared_ptr<PresentationImage> acquire_presentation_image(size_t slot, uint3
 // encoded: in menus the virtual-screen eyes are built from them. Desktop keeps its window mirror.
 bool headset_owns_display() noexcept {
 #if defined(__ANDROID__)
+  // The Quest's Android surface is an image nobody sees while the headset runs.
   return stereo_frame_provider_active();
+#elif defined(__APPLE__) && TARGET_OS_VISION
+  // The Vision Pro shows the game in the app's window until an immersive space
+  // runs the session (aurora_set_stereo_display_active), and in it again once
+  // that space closes.
+  return stereo_frame_provider_active() && g_stereoDisplayActive.load(std::memory_order_acquire);
 #else
   return g_config.xrHeadsetOnly && stereo_frame_provider_active();
 #endif
 }
 
+// The app's window is the display (Apple Vision Pro, headset not presenting): the snapshot is the
+// whole mono image, whatever the mirror view, as if no headset were there.
+bool window_is_display(bool headsetOwnsDisplay) noexcept {
+#if defined(__APPLE__) && TARGET_OS_VISION
+  return !headsetOwnsDisplay;
+#else
+  (void)headsetOwnsDisplay;
+  return false;
+#endif
+}
+
+// Whether a present can reach a screen: on the Vision Pro only while the window
+// hosting the layer is shown, since a layer in no window would never hand back
+// its drawables.
+bool display_layer_visible() noexcept {
+#if defined(__APPLE__) && TARGET_OS_VISION
+  return g_displayLayerVisible.load(std::memory_order_acquire);
+#else
+  return true;
+#endif
+}
+
+// V-Sync admission, presenter only. Fifo blocks in acquire and Present() once the display's queue
+// is full, and Present() runs under g_queueSubmitMutex, so presenting faster than the display would
+// stall every queue submit (the frame worker's, the eyes'). Admit about one present per refresh
+// period and drop the rest instead. Credit is counted in refresh periods; the cap and the admit
+// threshold absorb frame jitter.
+constexpr double kMaxDisplayCredit = 2.0;
+constexpr double kAdmitDisplayCredit = 0.75;
+double g_displayCredit = kMaxDisplayCredit;
+uint64_t g_displayCreditAtNanos = 0;
+
+uint64_t present_clock_nanos(PresentClock::time_point time) noexcept {
+  return static_cast<uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count());
+}
+
+bool admit_display_present(PresentClock::time_point at) noexcept {
+  const uint64_t period = window::refresh_period_nanos();
+  if (period == 0) {
+    return true;
+  }
+  const uint64_t atNanos = present_clock_nanos(at);
+  if (g_displayCreditAtNanos != 0 && atNanos > g_displayCreditAtNanos) {
+    g_displayCredit += static_cast<double>(atNanos - g_displayCreditAtNanos) / static_cast<double>(period);
+  }
+  g_displayCreditAtNanos = std::max(g_displayCreditAtNanos, atNanos);
+  g_displayCredit = std::min(g_displayCredit, kMaxDisplayCredit);
+  if (g_displayCredit < kAdmitDisplayCredit) {
+    return false;
+  }
+  g_displayCredit -= 1.0;
+  return true;
+}
+
+// A present that waited for a vblank means the display queue is full: hold off a full period.
+void report_display_present_wait(std::chrono::nanoseconds wait) noexcept {
+  const uint64_t period = window::refresh_period_nanos();
+  if (period != 0 && static_cast<uint64_t>(wait.count()) > period / 2) {
+    g_displayCredit = std::min(g_displayCredit, kAdmitDisplayCredit - 1.0);
+  }
+}
+
 bool present_presentation_job(const PresentationJob& job) {
   ZoneScoped;
-  if (headset_owns_display()) {
+  if (job.headsetOwnsDisplay || !display_layer_visible()) {
     return false;
   }
   const auto submissionStarted = PresentClock::now();
@@ -1458,6 +1862,11 @@ bool present_presentation_job(const PresentationJob& job) {
   bool presented = false;
   if (g_surfaceReconfigurePending.load(std::memory_order_acquire) || window::native_resize_pending() ||
       !window::is_presentable()) {
+    return false;
+  }
+  // Read once: a reconfigure only happens while the presenter is idle (begin_frame_impl).
+  const bool blockingPresent = webgpu::blocking_present_mode();
+  if (blockingPresent && !admit_display_present(std::max(job.presentAt, PresentClock::now()))) {
     return false;
   }
   std::chrono::nanoseconds lateBy{};
@@ -1565,6 +1974,9 @@ bool present_presentation_job(const PresentationJob& job) {
         acquired.reset();
       }
     }
+  }
+  if (blockingPresent) {
+    report_display_present_wait(acquireDuration + presentDuration);
   }
   const auto totalDuration =
       std::chrono::duration_cast<std::chrono::nanoseconds>(PresentClock::now() - submissionStarted);
@@ -1782,11 +2194,113 @@ void publish_stereo_screen_aspects(const webgpu::PresentSource& presentSource, c
   g_stereoSnapshotAspect.store(snapshot, std::memory_order_relaxed);
 }
 
+struct MetalFXSlot {
+  webgpu::metalfx::Size size{};
+  std::unique_ptr<webgpu::metalfx::SpatialScaler> scaler;
+  wgpu::BindGroup bindGroup;
+};
+std::array<MetalFXSlot, gx::MaxInterpolatedFrames + 1> g_metalfxSlots;
+size_t g_metalfxNextSlot = 0;
+webgpu::metalfx::SpatialScaler* g_metalfxPendingOutput = nullptr;
+bool g_metalfxFailed = false;
+
+void metalfx_failed(const std::string& reason) {
+  Log.warn("MetalFX spatial upscaling disabled: {}; using normal presentation", reason);
+  g_metalfxFailed = true;
+  g_metalfxStatus.store(AURORA_METALFX_ERROR);
+  g_metalfxPendingOutput = nullptr;
+  g_metalfxSlots = {};
+}
+
+wgpu::BindGroup upscale_presentation(wgpu::CommandEncoder& encoder,
+                                     const webgpu::PresentSource& source,
+                                     const webgpu::Viewport& viewport, bool enabled) {
+  if (!enabled) {
+    g_metalfxSlots = {};
+    g_metalfxFailed = false;
+    g_metalfxStatus.store(AURORA_METALFX_DISABLED);
+    return {};
+  }
+  if (!g_metalfxSupported.load()) {
+    g_metalfxStatus.store(AURORA_METALFX_UNSUPPORTED);
+    return {};
+  }
+  if (g_metalfxFailed) return {};
+  const webgpu::metalfx::Size size{
+      source.size.width, source.size.height,
+      static_cast<uint32_t>(viewport.width), static_cast<uint32_t>(viewport.height),
+      webgpu::g_graphicsConfig.surfaceConfiguration.format,
+  };
+  // The existing copy path samples perceptual values from unorm game images.
+  // Do not introduce implicit sRGB decoding or downscaling into MetalFX.
+  if (!size.inputWidth || !size.inputHeight || size.inputWidth >= size.outputWidth ||
+      size.inputHeight >= size.outputHeight ||
+      (source.format != wgpu::TextureFormat::RGBA8Unorm && source.format != wgpu::TextureFormat::BGRA8Unorm)) {
+    g_metalfxStatus.store(AURORA_METALFX_NOT_UPSCALING);
+    return {};
+  }
+  auto& slot = g_metalfxSlots[g_metalfxNextSlot++ % g_metalfxSlots.size()];
+  if (!slot.scaler || !(slot.size == size)) {
+    slot = {};
+    std::string error;
+    slot.scaler = webgpu::metalfx::create(g_instance, g_device, size, error);
+    if (!slot.scaler) {
+      if (error.empty()) g_metalfxStatus.store(AURORA_METALFX_NOT_UPSCALING);
+      else metalfx_failed(error);
+      return {};
+    }
+    slot.size = size;
+    wgpu::SamplerDescriptor samplerDescriptor{};
+    samplerDescriptor.magFilter = wgpu::FilterMode::Linear;
+    samplerDescriptor.minFilter = wgpu::FilterMode::Linear;
+    slot.bindGroup = webgpu::create_copy_bind_group(slot.scaler->output_view(),
+                                                   g_device.CreateSampler(&samplerDescriptor));
+    Log.info("MetalFX spatial slot: {}x{} -> {}x{}", size.inputWidth, size.inputHeight,
+             size.outputWidth, size.outputHeight);
+  }
+  if (!slot.scaler->begin_input()) {
+    metalfx_failed(slot.scaler->error());
+    return {};
+  }
+  const wgpu::RenderPassColorAttachment attachment{
+      .view = slot.scaler->input_view(),
+      .loadOp = wgpu::LoadOp::Clear,
+      .storeOp = wgpu::StoreOp::Store,
+  };
+  const wgpu::RenderPassDescriptor descriptor{
+      .label = "MetalFX input copy",
+      .colorAttachmentCount = 1,
+      .colorAttachments = &attachment,
+  };
+  auto pass = encoder.BeginRenderPass(&descriptor);
+  pass.SetPipeline(webgpu::g_CopyPipeline);
+  pass.SetBindGroup(0, source.bindGroup);
+  pass.SetViewport(0, 0, static_cast<float>(size.inputWidth), static_cast<float>(size.inputHeight), 0, 1);
+  pass.Draw(3);
+  pass.End();
+  // Submit the sealed scene and input copy before crossing to the native queue.
+  // The replacement encoder composites the upscaled image and ImGui normally.
+  auto buffer = encoder.Finish();
+  {
+    std::lock_guard submitLock(g_queueSubmitMutex);
+    g_queue.Submit(1, &buffer);
+  }
+  encoder = g_device.CreateCommandEncoder();
+  if (!slot.scaler->upscale()) {
+    metalfx_failed(slot.scaler->error());
+    return {};
+  }
+  g_metalfxPendingOutput = slot.scaler.get();
+  g_metalfxStatus.store(AURORA_METALFX_ACTIVE);
+  return slot.bindGroup;
+}
+
 // `presentSource` is latched in the seal prologue: by the time this encodes, the producer's next
 // gfx::begin_frame() may already have cleared the display-copy override.
-void encode_presentation_snapshot(const wgpu::CommandEncoder& encoder, const webgpu::PresentSource& presentSource,
-                                  const PresentationImage& image, bool includeImGui,
-                                  MirrorPlan plan = MirrorPlan::Mono, const ImDrawData* hostImGuiData = nullptr) {
+wgpu::BindGroup encode_presentation_snapshot(wgpu::CommandEncoder& encoder, const webgpu::PresentSource& presentSource,
+                                             const PresentationImage& image, bool includeImGui, bool metalfxEnabled,
+                                             MirrorPlan plan = MirrorPlan::Mono, const ImDrawData* hostImGuiData = nullptr,
+                                             const wgpu::BindGroup* cachedMetalFXOutput = nullptr) {
   ZoneScoped;
   auto viewport = webgpu::calculate_present_viewport(image.texture.size.width, image.texture.size.height,
                                                      presentSource.size.width, presentSource.size.height);
@@ -1796,6 +2310,15 @@ void encode_presentation_snapshot(const wgpu::CommandEncoder& encoder, const web
                                                              presentAspect);
   }
   wgpu::BindGroup presentBindGroup = presentSource.bindGroup;
+  wgpu::BindGroup newMetalFXOutput;
+  // Only the desktop's own view is upscaled; a headset mirror or Black draws no game image through it.
+  if (plan != MirrorPlan::Mono) {
+  } else if (cachedMetalFXOutput && *cachedMetalFXOutput) {
+    presentBindGroup = *cachedMetalFXOutput;
+  } else if (auto upscaled = upscale_presentation(encoder, presentSource, viewport, metalfxEnabled)) {
+    presentBindGroup = std::move(upscaled);
+    newMetalFXOutput = presentBindGroup;
+  }
   {
     const std::array attachments{
         wgpu::RenderPassColorAttachment{
@@ -1872,6 +2395,7 @@ void encode_presentation_snapshot(const wgpu::CommandEncoder& encoder, const web
     }
     pass.End();
   }
+  return newMetalFXOutput;
 }
 #endif
 
@@ -1886,6 +2410,13 @@ void shutdown() noexcept {
   g_stereoMirrorState.Reset();
   g_presentationImagePools = {};
   stereo_overlay::shutdown();
+  g_metalfxSlots = {};
+  g_metalfxPendingOutput = nullptr;
+  g_metalfxNextSlot = 0;
+  g_metalfxFailed = false;
+  g_metalfxRequested.store(false);
+  g_metalfxSupported.store(false);
+  g_metalfxStatus.store(AURORA_METALFX_DISABLED);
   imgui::shutdown();
   gfx::shutdown();
   webgpu::shutdown();
@@ -2011,6 +2542,7 @@ struct SealedFrameContext {
   bool retainStereo = false;
   imgui::StereoOverlay stereoOverlay;
   imgui::HostFramePtr imguiFrame;
+  bool metalfxEnabled = false;
 };
 
 const ImDrawData* host_imgui_data(const SealedFrameContext& ctx) noexcept {
@@ -2048,6 +2580,7 @@ void log_stereo_motion(const AuroraStereoFrame& input, uint64_t sampleTime, floa
     samples = {};
     maxRejected = 0;
     start = std::chrono::steady_clock::now();
+    g_stereoPlaybackClock.take_diagnostics();
     return;
   }
   const auto& retained = g_retainedStereo;
@@ -2065,18 +2598,41 @@ void log_stereo_motion(const AuroraStereoFrame& input, uint64_t sampleTime, floa
     return a >= b ? static_cast<double>(a - b) / 1e6 : -static_cast<double>(b - a) / 1e6;
   };
   const uint64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+  const auto playback = g_stereoPlaybackClock.take_diagnostics();
   Log.info("[vr-motion] {:.2f}s samples={} blended={} previous={} current={} discontinuous={} "
-           "same-time={} backwards={} scene-step={:.2f}/{:.2f}ms max-rejected={} | latest "
+           "same-time={} backwards={} scene-step={:.2f}/{:.2f}ms max-rejected={} | playback "
+           "room={:.2f}/{:.2f}ms delay={:.2f}ms shifted={} snapped={} display-irregular={} horizon-jumps={} | latest "
            "display-boundary={:.2f}ms prediction-lead={:.2f}ms sample-boundary={:.2f}ms weight={:.3f} | latest draws "
            "candidates={} matched={} prepared={} rejected={} replay-safe={} camera-separated={} "
            "vertex-motion={} vertex-held={} wrap-cuts={}",
            seconds, samples.samples, samples.blended, samples.atPrevious, samples.atCurrent,
            samples.discontinuous, samples.repeated, samples.backwards,
            samples.minStep == UINT64_MAX ? 0.0 : samples.minStep / 1e6, samples.maxStep / 1e6, maxRejected,
+           playback.minFromStart == std::numeric_limits<int64_t>::max() ? 0.0 : playback.minFromStart / 1e6,
+           playback.minToEnd == std::numeric_limits<int64_t>::max() ? 0.0 : playback.minToEnd / 1e6,
+           playback.delay / 1e6, playback.shifted, playback.snapped, playback.displayIrregular, playback.horizonJumps,
            deltaMs(input.displayTimeNanos, retained.boundary), deltaMs(input.displayTimeNanos, nowNs),
            deltaMs(sampleTime, retained.boundary), weight,
            draws.candidates, draws.matches, draws.preparedDraws, draws.rejectedDraws, draws.replaySafe,
            retained.cameraMotion.active, draws.vertexMotionDraws, draws.vertexMotionHeld, draws.animationWrapCuts);
+  // What the headset images of this window waited on (maxima): the worker taking their packet
+  // (it cannot while it runs a game frame's cycle), the renderer lock (a GX drain holds it), and
+  // their own render; the longest game-frame cycle with its stages, and the longest GX drain.
+  auto& timings = g_workerTimings;
+  const bool sealsSeen = timings.sealOffsetMinNs <= timings.sealOffsetMaxNs;
+  Log.info("[vr-worker] images={} late={} wake={:.2f}ms lock-wait={:.2f}ms render={:.2f}ms | cycles={} long={} "
+           "longest={:.2f}ms (seal {:.2f}, permit {:.2f}, prepare {:.2f}, encode {:.2f}) | gx-lock-hold={:.2f}ms | "
+           "sealed {:.2f} to {:.2f}ms from the boundary",
+           timings.images, timings.imagesLate, timings.imageWakeMaxNs / 1e6, timings.imageLockWaitMaxNs / 1e6,
+           timings.imageRenderMaxNs / 1e6, timings.cycles, timings.cyclesLong, timings.cycleMaxNs / 1e6,
+           timings.cycleSealNs / 1e6, timings.cyclePermitNs / 1e6, timings.cyclePrepareNs / 1e6,
+           timings.cycleEncodeNs / 1e6, timings.gxLockHoldMaxNs.exchange(0, std::memory_order_relaxed) / 1e6,
+           sealsSeen ? timings.sealOffsetMinNs / 1e6 : 0.0, sealsSeen ? timings.sealOffsetMaxNs / 1e6 : 0.0);
+  timings.sealOffsetMinNs = std::numeric_limits<int64_t>::max();
+  timings.sealOffsetMaxNs = std::numeric_limits<int64_t>::min();
+  timings.images = timings.imagesLate = timings.cycles = timings.cyclesLong = 0;
+  timings.imageWakeMaxNs = timings.imageLockWaitMaxNs = timings.imageRenderMaxNs = 0;
+  timings.cycleMaxNs = timings.cycleSealNs = timings.cyclePermitNs = timings.cyclePrepareNs = timings.cycleEncodeNs = 0;
   samples.clear_window();
   maxRejected = 0;
   start = now;
@@ -2086,7 +2642,9 @@ gfx::StereoReplayFrame interpolated_stereo_frame(const AuroraStereoFrame& input,
   const auto& retained = g_retainedStereo;
   const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
-  const uint64_t sampleTime = g_stereoPlaybackClock.sample_time(now);
+  const uint64_t sampleTime =
+      g_stereoPlaybackClock.sample_time(input.displayTimeNanos, input.displayPeriodNanos, now,
+                                        input.exactDisplayTimes);
   weight = retained.continuous
                ? stereo::interpolation_weight(sampleTime, retained.boundary, retained.interval)
                : 1.0f;
@@ -2110,7 +2668,10 @@ gfx::StereoReplayFrame interpolated_stereo_frame(const AuroraStereoFrame& input,
 }
 
 void run_retained_stereo_frame(gfx::SealedFrame& sealedFrame) noexcept {
+  const uint64_t wake = std::exchange(g_pendingImageWakeNs, 0);
+  const uint64_t lockRequested = steady_now_ns();
   std::lock_guard gpuLock(g_rendererGpuMutex);
+  const uint64_t locked = steady_now_ns();
   if (!gx::stereo_frame_interpolation_active() || !gfx::has_late_stereo_replay(sealedFrame))
     return;
   const auto input = request_stereo_frame(g_retainedStereo.logicalFrame, g_retainedStereo.contentTag);
@@ -2118,21 +2679,41 @@ void run_retained_stereo_frame(gfx::SealedFrame& sealedFrame) noexcept {
     return;
   float weight;
   auto replay = interpolated_stereo_frame(*input, weight);
+  eye_trace::line("late", "%llu,%u,%.4f", static_cast<unsigned long long>(input->frameToken),
+                  g_retainedStereo.logicalFrame, weight);
   auto encoder = g_device.CreateCommandEncoder();
   if (!gfx::prepare_late_stereo_replay(sealedFrame, encoder, replay, weight))
     return;
+  // With --fpslog the headset images are timed like the game frames: the eye passes, so one that
+  // finishes late shows whether its passes ran slowly or started late.
+  gfx::gpu_timing_begin_frame();
+  if (replay.multiview) {
+    gfx::render_stereo_eyes_multiview(sealedFrame, encoder, replay, false);
+  }
   for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
-    gfx::render_stereo_eye(sealedFrame, encoder, replay, eye, false);
+    if (!replay.multiview) {
+      gfx::render_stereo_eye(sealedFrame, encoder, replay, eye, false);
+    }
     // The panel texture from the last sealed frame; its draw data is not ours to touch here.
-    stereo_overlay::composite_immersive(encoder, g_stereoEyeTargets[eye].output().view, replay.eyes[eye].projection,
+    stereo_overlay::composite_immersive(encoder, drawn_eye_view(replay, eye), replay.eyes[eye].projection,
                                         replay.eyes[eye].viewFromCenter, eye);
   }
-  const auto sink = run_stereo_sink(encoder, input->frameToken, g_retainedStereo.logicalFrame, input->mode);
+  const auto sink =
+      run_stereo_sink(encoder, input->frameToken, g_retainedStereo.logicalFrame, input->mode, &replay);
+  gfx::gpu_timing_end_frame(encoder);
   const auto buffer = encoder.Finish();
   std::lock_guard submitLock(g_queueSubmitMutex);
   g_queue.Submit(1, &buffer);
   if (sink && sink->submitted)
     sink->submitted(sink->frame, sink->userdata);
+  gfx::gpu_timing_after_submit();
+  auto& timings = g_workerTimings;
+  const uint64_t lockWait = locked - lockRequested;
+  ++timings.images;
+  timings.imagesLate += wake + lockWait > kWorkerLateNs;
+  timings.imageWakeMaxNs = std::max(timings.imageWakeMaxNs, wake);
+  timings.imageLockWaitMaxNs = std::max(timings.imageLockWaitMaxNs, lockWait);
+  timings.imageRenderMaxNs = std::max(timings.imageRenderMaxNs, steady_now_ns() - locked);
 }
 
 // Phase 1: everything that touches producer-shared renderer state. Needs g_rendererGpuMutex and
@@ -2212,6 +2793,7 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
   ctx.snapshotWidth = (std::max)(windowSize.native_fb_width, 1u);
   ctx.snapshotHeight = (std::max)(windowSize.native_fb_height, 1u);
   ctx.logicalFrame = gfx::current_frame();
+  ctx.metalfxEnabled = g_metalfxRequested.load();
   // Latched before webgpu::clear_present_source_override() in the producer's
   // next gfx::begin_frame().
   ctx.presentSource = webgpu::current_present_source();
@@ -2239,7 +2821,12 @@ void seal_frame_locked(gfx::SealedFrame& sealedFrame, SealedFrameContext& ctx, u
                       continuous, cameraMotion};
   const uint64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                            std::chrono::steady_clock::now().time_since_epoch()).count();
-  g_stereoPlaybackClock.begin_scene(ctx.scheduleBaseNanos, now, continuous);
+  g_stereoPlaybackClock.begin_scene(ctx.scheduleBaseNanos, ctx.scheduleIntervalNanos, now, continuous);
+  if (ctx.scheduleBaseNanos != 0) {
+    const int64_t sealOffset = static_cast<int64_t>(now) - static_cast<int64_t>(ctx.scheduleBaseNanos);
+    g_workerTimings.sealOffsetMinNs = std::min(g_workerTimings.sealOffsetMinNs, sealOffset);
+    g_workerTimings.sealOffsetMaxNs = std::max(g_workerTimings.sealOffsetMaxNs, sealOffset);
+  }
   gfx::expire_bind_group_cache();
 }
 
@@ -2275,18 +2862,23 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   // mirroring an eye would strobe between two different images.
   // Nothing presents the snapshot on a headset, so it only needs the clear (see headset_owns_display).
   const bool headsetOnly = headset_owns_display();
+  // A window showing the game takes the mono image, as with no headset at all.
+  const bool mirrorsHeadset = stereo_frame_provider_active() && !window_is_display(headsetOnly);
   const MirrorPlan mirrorPlan =
       headsetOnly ? MirrorPlan::Black
-                  : g_stereoMirrorState.Resolve(gfx::get_stereo_mirror_view(), stereo_frame_provider_active(),
+                  : g_stereoMirrorState.Resolve(gfx::get_stereo_mirror_view(), mirrorsHeadset,
                                                 stereoOutput, immersiveReplay);
+  // MetalFX upscaling (macOS) submits the encoder and continues in a new one, which would part the eye replays from
+  // the stereo sink's submission below, so it only serves frames no headset takes.
+  const bool metalfxEnabled = ctx.metalfxEnabled && !stereoOutput && !stereo_frame_provider_active();
 
   // Each slot is submitted as soon as it is encoded, so the GPU starts slot 0 while slot 1 is still
   // recording. Queue order preserves the ordering the single batched buffer gave.
   const wgpu::CommandBufferDescriptor cmdBufDescriptor{
       .label = "Presentation slot command buffer",
   };
-  const auto submitEncodedSlot = [&](wgpu::CommandEncoder& target,
-                                     const PendingStereoSink* stereoSubmission = nullptr) {
+  const auto submitEncodedSlot = [&](wgpu::CommandEncoder& target, const PendingStereoSink* stereoSubmission = nullptr,
+                                     bool releaseMetalFXOutput = true) {
     const auto buffer = target.Finish(&cmdBufDescriptor);
     {
       std::lock_guard submitLock(g_queueSubmitMutex);
@@ -2297,28 +2889,42 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       if (stereoSubmission != nullptr && stereoSubmission->submitted != nullptr) {
         stereoSubmission->submitted(stereoSubmission->frame, stereoSubmission->userdata);
       }
+      if (releaseMetalFXOutput && g_metalfxPendingOutput) {
+        if (!g_metalfxPendingOutput->end_output()) metalfx_failed(g_metalfxPendingOutput->error());
+        g_metalfxPendingOutput = nullptr;
+      }
     }
   };
 
   // Ahead of every other ImGui pass of this frame: the ImGui backend keeps one projection uniform,
   // and the headset panel's canvas is not the desktop's size, so its pass has to reach the queue
   // before a desktop pass rewrites that uniform. The eyes below sample the texture it fills.
-  if (const auto panel = stereo_overlay::prepare(stereo_frame_provider_active() ? ctx.stereoOverlay.drawData : nullptr,
+  if (const auto panel = stereo_overlay::prepare(stereo_frame_provider_active() ? ctx.stereoOverlay.drawData.get() : nullptr,
                                                  ctx.stereoOverlay.widthFraction)) {
     std::lock_guard submitLock(g_queueSubmitMutex);
     g_queue.Submit(1, &panel);
+  }
+  // The badge's canvas has its own size too, so it gets its own submission.
+  if (const auto badge =
+          stereo_overlay::prepare_badge(stereo_frame_provider_active() ? ctx.stereoOverlay.badgeDrawData.get() : nullptr,
+                                        ctx.stereoOverlay.badgeWidthFraction, ctx.stereoOverlay.badgeCenterX,
+                                        ctx.stereoOverlay.badgeCenterY)) {
+    std::lock_guard submitLock(g_queueSubmitMutex);
+    g_queue.Submit(1, &badge);
   }
 
   if (ctx.replayInterpolatedFrames) {
     for (uint32_t interpolatedFrame = 0; interpolatedFrame < ctx.interpolatedFrameCount; ++interpolatedFrame) {
       gfx::render(sealedFrame, encoder, static_cast<int32_t>(interpolatedFrame), false);
       auto image = acquire_presentation_image(interpolatedFrame, ctx.snapshotWidth, ctx.snapshotHeight);
-      encode_presentation_snapshot(encoder, ctx.presentSource, *image, true, mirrorPlan, host_imgui_data(ctx));
+      encode_presentation_snapshot(encoder, ctx.presentSource, *image, true, metalfxEnabled, mirrorPlan,
+                                   host_imgui_data(ctx));
       presentationJobs.push_back({
           .image = std::move(image),
           .logicalFrame = ctx.logicalFrame,
           .presentAt = slotPresentDeadline(interpolatedFrame),
           .interpolated = true,
+          .headsetOwnsDisplay = headsetOnly,
       });
       submitEncodedSlot(encoder);
       encoder = g_device.CreateCommandEncoder(&encoderDescriptor);
@@ -2328,13 +2934,25 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   // A demanded CPU-visible EFB readback submits a prefix of the frame, so replaying the resumed
   // stream would mutate an already-rendered EFB. Render once, then duplicate into the slots.
   //
-  // On a headset an immersive frame's native render is never presented: the eyes replay the draws
-  // themselves and only sample the EFB copies it resolves. So it stops after the last pass that
-  // produces one of those copies (never the display copy), which on a Quest 3 was 4 to 6 ms of a
-  // 12 ms GPU frame spent on a 1280x720 image nobody saw. A pending CPU readback or a frame
-  // capture still gets the whole image.
+  // An immersive frame's native render reaches no headset: the eyes replay the draws themselves
+  // and only sample the EFB copies it resolves. Only the desktop window can show it, and only when
+  // its plan is Mono: Desktop view Normal, or an eye view until a seal has taken an immersive
+  // packet. None clears the window and the eye views otherwise copy the eyes.
+  // Otherwise it stops after the last pass that produces an EFB copy (never the display copy),
+  // which on a Quest 3, whose plan is always Black, was 4 to 6 ms of a 12 ms GPU frame spent on a
+  // 1280x720 image nobody saw. A frame capture still gets the whole image (and a request that lands
+  // after this check skips the cut frame, see encode_frame_capture). CPU readbacks never read
+  // this render: the sealed frame's lazy requests were dropped at the seal, a demanded one renders
+  // the producer's own frame, and the async ones read copies the cut keeps.
+  //
+  // With VR interpolation most frames are sealed without a stereo packet: their eyes are drawn
+  // later, once per display slot, by run_retained_stereo_frame, which samples the same copies and
+  // nothing else (about 2 ms of mono render a game frame on a Quest 3). A packet that arrives with
+  // the seal and is not an immersive replay (the virtual screen across a transition) builds its eyes
+  // from the whole image, so the retained case is only taken without one.
+  const bool eyesFromRetainedReplay = ctx.retainStereo && !ctx.stereoReplay.has_value();
   int32_t nativeRenderLastPass = INT32_MAX;
-  if (headsetOnly && immersiveReplay && !gfx::efb_ram::has_pending() &&
+  if (mirrorPlan != MirrorPlan::Mono && (immersiveReplay || eyesFromRetainedReplay) &&
       g_captureFrame.load(std::memory_order_acquire) == UINT32_MAX) {
     nativeRenderLastPass = gfx::last_pass_feeding_replay(sealedFrame);
   }
@@ -2342,18 +2960,25 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   // The copy targets now hold this frame's resolves, so queue their readbacks on the same encoder;
   // completion is harvested in gfx::after_submit, never waited on here.
   gfx::efb_ram::encode_async_downloads(encoder);
+  wgpu::BindGroup duplicatedMetalFXOutput;
   if (!ctx.replayInterpolatedFrames) {
     for (uint32_t interpolatedFrame = 0; interpolatedFrame < ctx.interpolatedFrameCount; ++interpolatedFrame) {
       auto image = acquire_presentation_image(interpolatedFrame, ctx.snapshotWidth, ctx.snapshotHeight);
-      encode_presentation_snapshot(encoder, ctx.presentSource, *image, true, mirrorPlan, host_imgui_data(ctx));
+      const auto newMetalFXOutput =
+          encode_presentation_snapshot(encoder, ctx.presentSource, *image, true, metalfxEnabled, mirrorPlan,
+                                       host_imgui_data(ctx), duplicatedMetalFXOutput ? &duplicatedMetalFXOutput : nullptr);
+      if (!duplicatedMetalFXOutput && newMetalFXOutput) {
+        duplicatedMetalFXOutput = newMetalFXOutput;
+      }
       presentationJobs.push_back({
           .image = std::move(image),
           .logicalFrame = ctx.logicalFrame,
           .presentAt = slotPresentDeadline(interpolatedFrame),
           .interpolated = true,
           .duplicated = true,
+          .headsetOwnsDisplay = headsetOnly,
       });
-      submitEncodedSlot(encoder);
+      submitEncodedSlot(encoder, nullptr, false);
       encoder = g_device.CreateCommandEncoder(&encoderDescriptor);
     }
   }
@@ -2370,10 +2995,15 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       ctx.stereoReplay = interpolated_stereo_frame(*ctx.stereoInput, weight);
       gfx::prepare_late_stereo_replay(sealedFrame, encoder, *ctx.stereoReplay, weight);
     }
+    if (ctx.stereoReplay->multiview) {
+      gfx::render_stereo_eyes_multiview(sealedFrame, encoder, *ctx.stereoReplay, !ctx.retainStereo);
+    }
     for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
-      gfx::render_stereo_eye(sealedFrame, encoder, *ctx.stereoReplay, eye,
-                             !ctx.retainStereo && eye + 1 == AURORA_STEREO_EYE_COUNT);
-      stereo_overlay::composite_immersive(encoder, g_stereoEyeTargets[eye].output().view,
+      if (!ctx.stereoReplay->multiview) {
+        gfx::render_stereo_eye(sealedFrame, encoder, *ctx.stereoReplay, eye,
+                               !ctx.retainStereo && eye + 1 == AURORA_STEREO_EYE_COUNT);
+      }
+      stereo_overlay::composite_immersive(encoder, drawn_eye_view(*ctx.stereoReplay, eye),
                                           ctx.stereoReplay->eyes[eye].projection,
                                           ctx.stereoReplay->eyes[eye].viewFromCenter, eye);
     }
@@ -2384,9 +3014,11 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   // so that snapshot must hold the mono image whatever the desktop ends up
   // showing. Black re-clears it below, once the eyes have taken their copy.
   const bool virtualScreenNeedsMono = stereoOutput && !immersiveReplay;
-  encode_presentation_snapshot(encoder, ctx.presentSource, *finalImage, true,
-                               virtualScreenNeedsMono ? MirrorPlan::Mono : mirrorPlan, host_imgui_data(ctx));
-  if (stereoOutput) {
+  encode_presentation_snapshot(encoder, ctx.presentSource, *finalImage, true, metalfxEnabled,
+                               virtualScreenNeedsMono ? MirrorPlan::Mono : mirrorPlan, host_imgui_data(ctx),
+                               duplicatedMetalFXOutput ? &duplicatedMetalFXOutput : nullptr);
+  // A window showing the game maps the app's pinches onto the picture with the same aspects.
+  if (stereoOutput || window_is_display(headsetOnly)) {
     publish_stereo_screen_aspects(ctx.presentSource, finalImage->texture.size, immersiveReplay);
   }
 
@@ -2411,19 +3043,22 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
       }
     }
     if (mirrorPlan == MirrorPlan::Black && !headsetOnly) {
-      encode_presentation_snapshot(encoder, ctx.presentSource, *finalImage, true, MirrorPlan::Black,
+      encode_presentation_snapshot(encoder, ctx.presentSource, *finalImage, true, false, MirrorPlan::Black,
                                    host_imgui_data(ctx));
     }
   }
   if (stereoOutput) {
-    pendingStereoSink = run_stereo_sink(encoder, ctx.stereoFrameToken, ctx.logicalFrame, ctx.stereoFrameMode);
+    pendingStereoSink = run_stereo_sink(encoder, ctx.stereoFrameToken, ctx.logicalFrame, ctx.stereoFrameMode,
+                                        ctx.stereoReplay ? &*ctx.stereoReplay : nullptr);
   }
-  auto pendingFrameCapture = encode_frame_capture(encoder, ctx.presentSource);
+  auto pendingFrameCapture =
+      encode_frame_capture(encoder, ctx.presentSource, nativeRenderLastPass == INT32_MAX);
   presentationJobs.push_back({
       .image = std::move(finalImage),
       .logicalFrame = ctx.logicalFrame,
       .presentAt = slotPresentDeadline(ctx.interpolatedFrameCount),
       .interpolated = false,
+      .headsetOwnsDisplay = headsetOnly,
   });
   gfx::gpu_timing_end_frame(encoder);
   submitEncodedSlot(encoder, pendingStereoSink ? &*pendingStereoSink : nullptr);
@@ -2533,14 +3168,22 @@ void record_frame_telemetry() {
   previousProcessCpu100ns = processCpu100ns;
   previousThreadCpu100ns = threadCpu100ns;
 #endif
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(AURORA_VISIONOS)
   {
-    // `adb shell setprop debug.wiicompiled.fpslog 1` before launch logs the game's rendered frame rate every five
-    // seconds. The headset compositor's own log (logcat tag VrApi) repeats frames, so it cannot show this.
+    // `adb shell setprop debug.wiicompiled.fpslog 1` before launch (on the Vision Pro: the app launched with
+    // `--fpslog`, which sets MKW_FPSLOG=1) logs the game's rendered frame rate every five seconds. The headset
+    // compositor's own log repeats frames, so it cannot show this.
     static const bool fpsLog = [] {
+#if defined(__ANDROID__)
       const bool on = android_debug::property_int("debug.wiicompiled.fpslog", 0) == 1;
-      // The same switch turns on the per-pass GPU timestamps reported below the frame-rate line.
+#else
+      const char* value = std::getenv("MKW_FPSLOG");
+      const bool on = value != nullptr && value[0] == '1';
+#endif
+      // The same switch turns on the per-pass GPU timestamps reported below the frame-rate line, and the
+      // count of why draws did not merge.
       gfx::gpu_timing_set_enabled(on);
+      gfx::g_countMergeBreaks.store(on, std::memory_order_relaxed);
       return on;
     }();
     if (fpsLog) {
@@ -2550,9 +3193,21 @@ void record_frame_telemetry() {
       // GPU timings: an overlay that stops draws merging shows up here long before it shows up as a frame rate.
       static uint64_t windowDraws = 0;
       static uint64_t windowMerged = 0;
+      static std::array<uint64_t, 8> windowBreaks{};
       ++windowFrames;
       windowDraws += gfx::g_stats.drawCallCount;
       windowMerged += gfx::g_stats.mergedDrawCallCount;
+      {
+        const auto& breaks = gfx::g_sealedMergeBreaks;
+        windowBreaks[0] += breaks.stateDirty;
+        windowBreaks[1] += breaks.particleMotion;
+        windowBreaks[2] += breaks.orthographicStereo;
+        windowBreaks[3] += breaks.noPreviousDraw;
+        windowBreaks[4] += breaks.linesOrPoints;
+        windowBreaks[5] += breaks.vertexMotion;
+        windowBreaks[6] += breaks.instanced;
+        windowBreaks[7] += breaks.nativeWheel;
+      }
       const auto now = std::chrono::steady_clock::now();
       const std::chrono::duration<double> elapsed = now - windowStart;
       if (elapsed.count() >= 5.0) {
@@ -2574,8 +3229,56 @@ void record_frame_telemetry() {
                  permitWait, prepare, encode,
                  static_cast<double>(windowDraws) / std::max(windowFrames, 1u),
                  static_cast<double>(windowMerged) / std::max(windowFrames, 1u));
+        // Why the frame's draws did not join the draw before them (gfx::MergeBreakCounts): what a
+        // batching change could still win, and what it would have to preserve.
+        const auto perFrame = [&](size_t i) { return static_cast<double>(windowBreaks[i]) / std::max(windowFrames, 1u); };
+        Log.info("Draws a frame not merged into the one before: {:.0f} by a GX state change, {:.0f} particle "
+                 "quads, {:.0f} 2D draws while stereo records, {:.0f} first of a pass, {:.0f} lines or points, "
+                 "{:.0f} after a vertex-motion draw, {:.0f} after an instanced draw, {:.0f} by the wheel's arrays",
+                 perFrame(0), perFrame(1), perFrame(2), perFrame(3), perFrame(4), perFrame(5), perFrame(6),
+                 perFrame(7));
+        windowBreaks = {};
         windowDraws = 0;
         windowMerged = 0;
+        if (gfx::geometry_buffer_capacity() != 0) {
+          // The geometry cache's window: lists drawn from it, resolved into it, and the ones it could not take.
+          namespace cache = gx::geometry_cache;
+          const auto take = [](std::atomic<uint32_t>& counter) {
+            return static_cast<double>(counter.exchange(0, std::memory_order_relaxed)) / std::max(windowFrames, 1u);
+          };
+          const double hits = take(cache::g_hits);
+          const double misses = take(cache::g_misses);
+          const double revalidated = take(cache::g_revalidated);
+          const double reresolved = take(cache::g_reresolved);
+          const double unsupported = take(cache::g_inPlaceUnsupported);
+          const double untracked = take(cache::g_inPlaceUntracked);
+          const double full = take(cache::g_inPlaceFull);
+          const double volatiles = take(cache::g_inPlaceVolatile);
+          const double native = take(cache::g_nativeDraws);
+          const auto stats = cache::stats();
+          Log.info("Geometry cache a frame: {:.0f} lists drawn from it ({:.0f} through native vertex input, {:.1f} "
+                   "after a re-digest), {:.1f} resolved into it ({:.1f} replacing changed bytes), in place {:.1f} "
+                   "unsupported, {:.1f} untracked, {:.1f} for want of room, {:.1f} rewritten by the game; {} "
+                   "entries, {:.1f} MiB of {} MiB resident",
+                   hits, native, revalidated, misses, reresolved, unsupported, untracked, full, volatiles,
+                   stats.entries, static_cast<double>(stats.residentBytes) / (1024.0 * 1024.0), stats.capacity >> 20);
+        }
+        {
+          // The frames' staging high water (gfx::StagingStats): how close the frames came to the regions'
+          // ends, and what did not fit.
+          auto& staging = gfx::g_stagingStats;
+          const auto take = [](std::atomic<uint32_t>& counter) {
+            return counter.exchange(0, std::memory_order_relaxed);
+          };
+          const uint32_t peakVertices = take(staging.peakVertexBytes);
+          const uint32_t peakIndices = take(staging.peakIndexBytes);
+          const uint32_t stops = take(staging.deindexStops);
+          const uint32_t skipped = take(staging.skippedDraws);
+          Log.info("Frame staging high water: vertices {} of {} KiB, indices {} of {} KiB; de-indexing stopped "
+                   "early on {} frames, {} draws skipped",
+                   peakVertices >> 10, gfx::VertexBufferSize >> 10, peakIndices >> 10, gfx::IndexBufferSize >> 10,
+                   stops, skipped);
+        }
         if (const std::string gpuTiming = gfx::gpu_timing_report(); !gpuTiming.empty()) {
           Log.info("{}", gpuTiming);
         }
@@ -2607,12 +3310,14 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame, uint64_t contentTag, 
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - since).count());
   };
-  auto stretchStarted = std::chrono::steady_clock::now();
+  const auto cycleStarted = std::chrono::steady_clock::now();
+  auto stretchStarted = cycleStarted;
   {
     std::lock_guard gpuLock(g_rendererGpuMutex);
     seal_frame_locked(sealedFrame, ctx, contentTag, sceneAnchor, std::move(hostImGuiFrame));
   }
-  g_workerSealNs.fetch_add(elapsedNs(stretchStarted), std::memory_order_relaxed);
+  const uint64_t sealNs = elapsedNs(stretchStarted);
+  g_workerSealNs.fetch_add(sealNs, std::memory_order_relaxed);
   stretchStarted = std::chrono::steady_clock::now();
 
   {
@@ -2623,14 +3328,16 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame, uint64_t contentTag, 
     }
     g_frameWorker.prepareAllowed = false;
   }
-  g_workerPermitWaitNs.fetch_add(elapsedNs(stretchStarted), std::memory_order_relaxed);
+  const uint64_t permitNs = elapsedNs(stretchStarted);
+  g_workerPermitWaitNs.fetch_add(permitNs, std::memory_order_relaxed);
   stretchStarted = std::chrono::steady_clock::now();
 
   // Preparing the next frame belongs to the SEALED phase: without a fresh pass 0 and mapped
   // staging buffers the producer's drain has nowhere to put its commands.
   bool imguiNewFrameOwed = false;
   const bool prepared = begin_frame_impl(false, ImGuiFramePolicy::Deferred, &imguiNewFrameOwed);
-  g_workerPrepareNs.fetch_add(elapsedNs(stretchStarted), std::memory_order_relaxed);
+  const uint64_t prepareNs = elapsedNs(stretchStarted);
+  g_workerPrepareNs.fetch_add(prepareNs, std::memory_order_relaxed);
   stretchStarted = std::chrono::steady_clock::now();
 
   // SEALED before the encode, always. The encode reads only `ctx` and the sealed passes, so it
@@ -2652,13 +3359,25 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame, uint64_t contentTag, 
     std::lock_guard gpuLock(g_rendererGpuMutex);
     imgui::new_frame(window::get_window_size());
   }
-  g_workerEncodeNs.fetch_add(elapsedNs(stretchStarted), std::memory_order_relaxed);
+  const uint64_t encodeNs = elapsedNs(stretchStarted);
+  g_workerEncodeNs.fetch_add(encodeNs, std::memory_order_relaxed);
   {
     std::lock_guard lock(g_frameWorker.mutex);
     g_frameWorker.ready.store(true, std::memory_order_release);
   }
   g_frameWorker.cv.notify_all();
 
+  auto& timings = g_workerTimings;
+  const uint64_t cycleNs = elapsedNs(cycleStarted);
+  ++timings.cycles;
+  timings.cyclesLong += cycleNs > kWorkerLateNs;
+  if (cycleNs > timings.cycleMaxNs) {
+    timings.cycleMaxNs = cycleNs;
+    timings.cycleSealNs = sealNs;
+    timings.cyclePermitNs = permitNs;
+    timings.cyclePrepareNs = prepareNs;
+    timings.cycleEncodeNs = encodeNs;
+  }
   record_frame_telemetry();
   return true;
 }
@@ -2667,7 +3386,7 @@ bool run_frame_worker_cycle(gfx::SealedFrame& sealedFrame, uint64_t contentTag, 
 // Synchronous frame submission: seal, encode and present inline on the calling thread. Used when
 // the frame worker is disabled (RenderDoc captures) and on the boot path.
 void end_frame_impl(bool pumpEvents, bool drainFifo, uint64_t contentTag,
-                    const StereoSceneAnchor& sceneAnchor, imgui::HostFramePtr hostImGuiFrame) noexcept {
+                    const StereoSceneAnchor& sceneAnchor, imgui::HostFramePtr hostImGuiFrame) {
   ZoneScoped;
 #ifdef AURORA_ENABLE_GX
   webgpu::fail_if_device_lost();
@@ -2677,11 +3396,9 @@ void end_frame_impl(bool pumpEvents, bool drainFifo, uint64_t contentTag,
   gfx::SealedFrame sealedFrame;
   SealedFrameContext ctx;
   std::vector<PresentationJob> presentationJobs;
+  if (drainFifo) gx::fifo::drain();
   {
     std::lock_guard gpuLock(g_rendererGpuMutex);
-    if (drainFifo) {
-      gx::fifo::drain();
-    }
     seal_frame_locked(sealedFrame, ctx, contentTag, sceneAnchor, std::move(hostImGuiFrame));
     presentationJobs = encode_sealed_frame(sealedFrame, ctx);
   }
@@ -2760,7 +3477,7 @@ bool begin_frame() noexcept {
   return prepared;
 }
 
-void end_frame(uint64_t contentTag, imgui::HostFramePtr hostImGuiFrame) noexcept {
+void end_frame(uint64_t contentTag, imgui::HostFramePtr hostImGuiFrame) {
 #ifdef AURORA_ENABLE_GX
   webgpu::fail_if_device_lost();
 #endif
@@ -2782,10 +3499,7 @@ void end_frame(uint64_t contentTag, imgui::HostFramePtr hostImGuiFrame) noexcept
 
   // Seal all current GX work on the CPU while the renderer is known ready.
   // Later FIFO writes belong exclusively to the next frame.
-  {
-    std::lock_guard gpuLock(g_rendererGpuMutex);
-    gx::fifo::drain();
-  }
+  gx::fifo::drain();
   {
     std::lock_guard lock(g_frameWorker.mutex);
     g_frameWorker.framePrepared = false;
@@ -2833,6 +3547,10 @@ void quiesce_frame_worker() noexcept {
   }
 }
 std::recursive_mutex& renderer_gpu_mutex() noexcept { return g_rendererGpuMutex; }
+void note_renderer_lock_hold(uint64_t nanoseconds) noexcept {
+  atomic_max(g_workerTimings.gxLockHoldMaxNs, nanoseconds);
+}
+uint64_t renderer_lock_clock_ns() noexcept { return steady_now_ns(); }
 bool stereo_frame_provider_active() noexcept { return g_stereoProviderActive.load(std::memory_order_acquire); }
 
 void set_stereo_frame_provider(AuroraStereoFrameProvider provider, void* userdata) noexcept {
@@ -2846,7 +3564,12 @@ void set_stereo_frame_provider(AuroraStereoFrameProvider provider, void* userdat
       .callback = provider,
       .userdata = userdata,
   };
-  g_stereoProviderActive.store(provider != nullptr, std::memory_order_release);
+  const bool wasActive = g_stereoProviderActive.exchange(provider != nullptr, std::memory_order_acq_rel);
+  // V-Sync never applies while a provider is registered (see best_present_mode): reconfigure the
+  // surface's present mode at the next frame boundary when that changes.
+  if (wasActive != (provider != nullptr) && webgpu::vsync_enabled()) {
+    request_surface_reconfigure();
+  }
 }
 
 void set_stereo_scene_anchor(const float anchorFromScene[12]) noexcept {
@@ -2891,6 +3614,10 @@ void set_sink(SinkCallback callback, SubmitCallback submitted, void* userdata) n
 }
 } // namespace stereo
 #endif
+void submit_staging_commands(const wgpu::CommandBuffer& commands) {
+  std::lock_guard submitLock(g_queueSubmitMutex);
+  webgpu::g_queue.Submit(1, &commands);
+}
 } // namespace aurora
 
 // C API bindings
@@ -2969,6 +3696,8 @@ void aurora_notify_stereo_frame() {
 #ifdef AURORA_ENABLE_GX
   std::lock_guard lock(aurora::g_frameWorker.mutex);
   if (aurora::g_frameWorker.started && aurora::gx::stereo_frame_interpolation_active()) {
+    if (!aurora::g_frameWorker.stereoPending)
+      aurora::g_workerTimings.notifiedNs.store(aurora::steady_now_ns(), std::memory_order_relaxed);
     aurora::g_frameWorker.stereoPending = true;
     aurora::g_frameWorker.cv.notify_one();
   }
@@ -3063,10 +3792,6 @@ bool aurora_flush_efb_copies_to_ram() {
   if (!aurora::gfx::efb_ram::has_pending()) {
     return true;
   }
-  if (!aurora::gfx::efb_ram::prepare_downloads()) {
-    return false;
-  }
-
   // This finalizes the frame still being recorded, on the producer thread, so join the whole cycle
   // first: the encode phase owns the previous passes, EFB targets and image pool.
   aurora::wait_for_frame_worker();
@@ -3074,6 +3799,7 @@ bool aurora_flush_efb_copies_to_ram() {
   // suffix cannot safely be replayed against the same mutable EFB resources.
   aurora::gx::mark_frame_interpolation_replay_unsafe();
   aurora::gx::fifo::drain();
+  if (!aurora::gfx::efb_ram::prepare_downloads()) return false;
   const wgpu::CommandEncoderDescriptor encoderDescriptor{
       .label = "GX CPU-visible EFB copy encoder",
   };
@@ -3099,7 +3825,7 @@ bool aurora_flush_efb_copies_to_ram() {
 }
 bool aurora_flush_efb_copy_to_ram(void* dest) {
 #ifdef AURORA_ENABLE_GX
-  if (dest == nullptr || !aurora::gfx::efb_ram::has_pending(dest) || !aurora::gfx::efb_ram::prepare_downloads(dest)) {
+  if (dest == nullptr || !aurora::gfx::efb_ram::has_pending(dest)) {
     return false;
   }
 
@@ -3110,6 +3836,7 @@ bool aurora_flush_efb_copy_to_ram(void* dest) {
   // image instead of replaying this split frame.
   aurora::gx::mark_frame_interpolation_replay_unsafe();
   aurora::gx::fifo::drain();
+  if (!aurora::gfx::efb_ram::prepare_downloads(dest)) return false;
   const wgpu::CommandEncoderDescriptor encoderDescriptor{
       .label = "GX demanded EFB copy encoder",
   };
@@ -3151,6 +3878,16 @@ void aurora_set_stereo_skip_copy_clears(bool enabled) { aurora::gfx::set_stereo_
 bool aurora_get_stereo_skip_copy_clears() { return aurora::gfx::get_stereo_skip_copy_clears(); }
 void aurora_set_stereo_single_pass_eyes(bool enabled) { aurora::gfx::set_stereo_single_pass_eyes(enabled); }
 bool aurora_get_stereo_single_pass_eyes() { return aurora::gfx::get_stereo_single_pass_eyes(); }
+void aurora_set_stereo_multiview(bool enabled) { aurora::gfx::stereo_multiview::set_requested(enabled); }
+bool aurora_get_stereo_multiview() { return aurora::gfx::stereo_multiview::requested(); }
+bool aurora_stereo_multiview_available() {
+  return aurora::gfx::stereo_multiview::kApiAvailable && aurora::gfx::stereo_multiview::supported();
+}
+void aurora_set_gx_deindex_vertices(bool enabled) { aurora::gfx::set_gx_deindex_vertices(enabled); }
+bool aurora_get_gx_deindex_vertices() { return aurora::gfx::get_gx_deindex_vertices(); }
+void aurora_set_gx_geometry_cache_mb(uint32_t mb) { aurora::gfx::set_geometry_buffer_capacity_mb(mb); }
+void aurora_request_geometry_cache_clear(void) { aurora::gx::geometry_cache::request_clear(); }
+void aurora_set_gx_native_vertex_input(bool enabled) { aurora::gfx::set_gx_native_vertex_input(enabled); }
 void aurora_set_stereo_foveation(uint32_t level) {
   aurora::gfx::set_stereo_foveation(std::min(level, aurora::gfx::foveation::kLevelCount - 1));
 }
@@ -3171,6 +3908,12 @@ bool aurora_get_stereo_screen_aspects(float* pictureAspect, float* snapshotAspec
   return true;
 }
 void aurora_set_stereo_mirror_view(AuroraStereoMirrorView view) { aurora::gfx::set_stereo_mirror_view(view); }
+void aurora_set_stereo_display_active(bool active) {
+  aurora::g_stereoDisplayActive.store(active, std::memory_order_release);
+}
+void aurora_set_display_layer_visible(bool visible) {
+  aurora::g_displayLayerVisible.store(visible, std::memory_order_release);
+}
 AuroraStereoMirrorView aurora_get_stereo_mirror_view() { return aurora::gfx::get_stereo_mirror_view(); }
 void aurora_set_background_input(bool value) {
   aurora::g_config.allowJoystickBackgroundEvents = value;
@@ -3178,3 +3921,13 @@ void aurora_set_background_input(bool value) {
 }
 void aurora_set_display_mode(AuroraDisplayMode mode) { aurora::window::set_display_mode(mode); }
 AuroraDisplayMode aurora_get_display_mode() { return aurora::window::get_display_mode(); }
+void aurora_enable_vsync(bool enabled) {
+  aurora::webgpu::set_vsync_enabled(enabled);
+  // Applied by the render thread at its next frame boundary, with the presenter idle.
+  aurora::request_surface_reconfigure();
+}
+SDL_Window* aurora_get_window() { return aurora::window::get_sdl_window(); }
+void aurora_set_metalfx_spatial(bool enabled) { aurora::g_metalfxRequested.store(enabled); }
+bool aurora_get_metalfx_spatial() { return aurora::g_metalfxRequested.load(); }
+bool aurora_is_metalfx_spatial_supported() { return aurora::g_metalfxSupported.load(); }
+AuroraMetalFXStatus aurora_get_metalfx_status() { return aurora::g_metalfxStatus.load(); }

@@ -128,9 +128,16 @@ enum { AURORA_VR_HAND_JOINT_COUNT = 26 };
 typedef struct {
   bool tracked;
   bool held;
+  // The headset shows the wearer's own hand: it is posed, for the item held
+  // over its palm, but not drawn.
+  bool hidden;
   // The hand-tracking joints below are valid: the hand is drawn from them
   // instead of curling from squeeze at seatFromGrip.
   bool jointsValid;
+  // The game's own character model draws this hand (character body), so no
+  // hand is drawn here; anything the hand carries still is. Aurora sets it for
+  // each replayed frame from that frame's AuroraCockpitItem.characterHands.
+  bool characterHand;
   float squeeze;
   float seatFromGrip[12];
   // XR_EXT_hand_tracking joints in XR_HAND_JOINT_* order, each a row-major 3x4
@@ -148,19 +155,28 @@ typedef struct {
   float handlebarRadius;
   // World units per metre used to build this packet's eye transforms.
   float unitsPerMeter;
+  // The held item's largest side in metres; zero, or a size out of range,
+  // keeps the default (cockpit_item::kDefaultItemSize).
+  float itemSize;
   float seatFromHandlebar[12];
   float eyeFromSeat[AURORA_STEREO_EYE_COUNT][12];
   AuroraCockpitHand hands[2];
 } AuroraCockpit;
 
 // Inventory from the same guest frame as the scene. hand: 0 left, 1 right,
-// 2 off. A zero-initialised value has no item.
+// 2 off. A zero-initialised value has no item. characterHands: the hands the
+// game's character model drew in that frame (bit 0 left, bit 1 right; the
+// character body), which the cockpit then does not draw (AuroraCockpitHand
+// characterHand is set from it for the replayed frame). useMark: changes with
+// each use of an item used several times (the golden mushroom), 0 otherwise.
 typedef struct {
   uint64_t raceGeneration;
   uint8_t id;
   uint8_t count;
   uint8_t hand;
   bool valid;
+  uint8_t characterHands;
+  uint32_t useMark;
 } AuroraCockpitItem;
 
 typedef struct {
@@ -196,9 +212,10 @@ typedef struct {
   // Appended to preserve the frameToken/eyes prefix used by older providers.
   AuroraStereoFrameMode mode;
   uint64_t contentTag;
-  // Predicted display time converted to std::chrono::steady_clock nanoseconds.
-  // Used for diagnostics. Scene playback has its own clock; the eye poses remain
-  // predicted for this time even when the runtime looks several game frames ahead.
+  // Predicted display time converted to std::chrono::steady_clock nanoseconds, 0 when
+  // unknown. With VR interpolation, scene playback advances by its steps between
+  // packets, never by its absolute value: the eye poses remain predicted for this time
+  // even when the runtime looks several game frames ahead.
   uint64_t displayTimeNanos;
   // Optional; inactive when zero-initialised.
   AuroraCockpit cockpit;
@@ -214,6 +231,13 @@ typedef struct {
   // full-density region then centres there instead of on each eye's forward direction.
   float gaze[AURORA_STEREO_EYE_COUNT][2];
   bool gazeValid;
+  // The compositor's predicted display period in nanoseconds, 0 when unknown. Scene
+  // playback trusts a step between display times only when it is whole periods.
+  uint64_t displayPeriodNanos;
+  // displayTimeNanos is the compositor's presentation slot for this image (visionOS's
+  // CompositorServices), not a prediction whose horizon can move (Virtual Desktop's):
+  // scene playback follows its steps even for an image rendered late.
+  bool exactDisplayTimes;
 } AuroraStereoFrame;
 
 /**
@@ -237,8 +261,11 @@ typedef struct {
   AuroraBackend desiredBackend;
   uint32_t msaa;
   uint16_t maxTextureAnisotropy;
-  // No vsync knob exists: the swapchain is always configured for a
-  // non-blocking present mode (Immediate, else Mailbox). See best_present_mode.
+  // Desktop window only: present with Fifo, at most once per display refresh, dropping surplus
+  // frames instead of blocking the producer. Off keeps the non-blocking mode (Immediate, else
+  // Mailbox; see best_present_mode). Never applies while a stereo frame provider (an OpenXR
+  // session) is registered: the headset paces itself and its eyes share the queue with the mirror.
+  bool vsync;
   bool startFullscreen;
   bool allowJoystickBackgroundEvents;
   bool pauseOnFocusLost;
@@ -293,6 +320,9 @@ typedef struct {
   // headset such as the Steam Frame's native build): skip presenting it and stop
   // the mono render after the last pass the eyes sample, as Android always does.
   bool xrHeadsetOnly;
+
+  // Keeps the window hidden for the whole run without pausing rendering.
+  bool startHidden;
 } AuroraConfig;
 
 typedef enum {
@@ -427,6 +457,24 @@ void aurora_set_pause_on_focus_lost(bool value);
 void aurora_set_background_input(bool value);
 void aurora_set_display_mode(AuroraDisplayMode mode);
 AuroraDisplayMode aurora_get_display_mode();
+// See AuroraConfig.vsync. Takes effect at the next frame boundary.
+void aurora_enable_vsync(bool enabled);
+SDL_Window* aurora_get_window();
+
+typedef enum {
+  AURORA_METALFX_DISABLED,
+  AURORA_METALFX_UNSUPPORTED,
+  AURORA_METALFX_NOT_UPSCALING,
+  AURORA_METALFX_ACTIVE,
+  AURORA_METALFX_ERROR,
+} AuroraMetalFXStatus;
+
+// Changes are consumed at the next sealed frame boundary. MetalFX only applies
+// when both source dimensions are smaller than the aspect-fitted output.
+void aurora_set_metalfx_spatial(bool enabled);
+bool aurora_get_metalfx_spatial();
+bool aurora_is_metalfx_spatial_supported();
+AuroraMetalFXStatus aurora_get_metalfx_status();
 
 AuroraBackend aurora_get_backend();
 const AuroraBackend* aurora_get_available_backends(size_t* count);

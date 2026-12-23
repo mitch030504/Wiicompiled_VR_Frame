@@ -6,6 +6,9 @@
 namespace settings_overlay {
 // Apply persistent controller settings once Aurora has discovered host devices.
 void InitializeRuntimeSettings() noexcept;
+// Make the headset panel's and badge's ImGui contexts. Call before the first frame is presented:
+// ImGui switches to a context while creating it, and Aurora's frame worker cannot draw meanwhile.
+void PrepareHeadsetPanels();
 // Draw the F10 settings bar before each Aurora present.
 void HandleEvents(const AuroraEvent* events) noexcept;
 void Draw() noexcept;
@@ -16,8 +19,9 @@ void AdvancePresentedFrame() noexcept;
 // converted with the world scale currently in effect, so switching the
 // first-person camera on or off has to repeat it.
 void RefreshVrHudVirtualScreen() noexcept;
-// Flips the first-person camera exactly as its F10 checkbox does, on the game
-// thread at the next frame. Callable from any thread (the VR controllers'
+// Switches the race in progress between first person and the game's camera,
+// as F10 > Camera > This race does, on the game thread at the next frame; the
+// default camera is unchanged. Callable from any thread (the VR controllers'
 // right-thumbstick click).
 void RequestFirstPersonToggle() noexcept;
 // Put host controllers back to a neutral state before the process ends.

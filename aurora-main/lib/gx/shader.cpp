@@ -173,6 +173,12 @@ static std::string color_arg_reg(GXTevColorArg arg, size_t stageIdx, const Shade
   case GX_CC_KONST: {
     switch (stage.kcSel) {
       DEFAULT_FATAL("invalid kcSel {}", underlying(stage.kcSel));
+    // Unsourced encodings evaluate to zero in hardware.
+    case static_cast<GXTevKColorSel>(0x08):
+    case static_cast<GXTevKColorSel>(0x09):
+    case static_cast<GXTevKColorSel>(0x0A):
+    case static_cast<GXTevKColorSel>(0x0B):
+      return "vec3f(0.0)";
     case GX_TEV_KCSEL_8_8:
       return "vec3f(1.0)";
     case GX_TEV_KCSEL_7_8:
@@ -274,6 +280,16 @@ static std::string alpha_arg_reg(GXTevAlphaArg arg, size_t stageIdx, const Shade
   case GX_CA_KONST: {
     switch (stage.kaSel) {
       DEFAULT_FATAL("invalid kaSel {}", underlying(stage.kaSel));
+    // Unsourced encodings evaluate to zero in hardware.
+    case static_cast<GXTevKAlphaSel>(0x08):
+    case static_cast<GXTevKAlphaSel>(0x09):
+    case static_cast<GXTevKAlphaSel>(0x0A):
+    case static_cast<GXTevKAlphaSel>(0x0B):
+    case static_cast<GXTevKAlphaSel>(0x0C):
+    case static_cast<GXTevKAlphaSel>(0x0D):
+    case static_cast<GXTevKAlphaSel>(0x0E):
+    case static_cast<GXTevKAlphaSel>(0x0F):
+      return "0.0";
     case GX_TEV_KASEL_8_8:
       return "1.0";
     case GX_TEV_KASEL_7_8:
@@ -689,7 +705,8 @@ auto normal_group_load(const ShaderConfig& config, u8 group, std::string_view vi
 
   auto buf = "vbuf"sv;
   auto offs = fmt::format("ubuf.vtx_start + {} * {}u + {}u", vidx, config.vtxStride, mapping.offset);
-  auto le = false; // Vertex buffer is always big endian (for now)
+  // Direct FIFO data is big endian; a record the FIFO processor de-indexed carries its array's byte order.
+  bool le = mapping.le;
   const bool indexedNbt3 =
       mapping.nrmIndexCount == 3 && (mapping.attrType == GX_INDEX8 || mapping.attrType == GX_INDEX16);
   const u32 groupOffset = indexedNbt3 ? 0 : group * 3u * attr_comp_type_size(mapping.compType);
@@ -713,14 +730,59 @@ auto normal_group_load(const ShaderConfig& config, u8 group, std::string_view vi
   return fetch_attr(mapping, buf, offs, le, 3);
 }
 
+// Native vertex input (gx/native_vertex.hpp): the WGSL type of an attribute's vertex-stage input, and the value the
+// shader reads from it. The fixed-point scaling is the storage path's expression, so a record decodes to the same
+// floats whichever way it arrives.
+static std::string native_input_type(GXAttr attr, const AttrConfig& mapping) {
+  if (attr < GX_VA_POS) {
+    return "u32";
+  }
+  if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
+    return "vec4f";
+  }
+  if (mapping.compType == GX_F32) {
+    return mapping.cnt == 1 ? "f32" : fmt::format("vec{}f", mapping.cnt);
+  }
+  return fmt::format("vec{}{}", mapping.cnt <= 2 ? 2 : 4,
+                     mapping.compType == GX_S8 || mapping.compType == GX_S16 ? "i" : "u");
+}
+
+static std::string native_attr_load(GXAttr attr, const AttrConfig& mapping) {
+  std::string value = fmt::format("native_attr{}", static_cast<u32>(attr));
+  if (attr < GX_VA_POS) {
+    // The matrix index byte, fetched with its whole word. GX matrix indices are six bits.
+    value = fmt::format("(({} >> {}u) & 63u)", value, (mapping.offset % 4) * 8);
+    return attr == GX_VA_PNMTXIDX ? fmt::format("({} / 3u)", value) : value;
+  }
+  if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
+    return value;
+  }
+  if (mapping.compType != GX_F32) {
+    constexpr std::array swizzles{"x", "xy", "xyz", "xyzw"};
+    const auto type = mapping.cnt == 1 ? "f32" : fmt::format("vec{}f", mapping.cnt);
+    value = fmt::format("({}({}.{}) / f32({}u))", type, value, swizzles[mapping.cnt - 1], 1u << mapping.frac);
+  }
+  if (attr == GX_VA_POS && mapping.cnt == 2) {
+    return fmt::format("vec3f({}, 0.0)", value);
+  }
+  if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7 && mapping.cnt == 1) {
+    return fmt::format("vec2f({}, 0.0)", value);
+  }
+  return value;
+}
+
 auto attr_load(const ShaderConfig& config, GXAttr attr, std::string_view vidx) -> std::string {
   const auto& mapping = config.attrs[attr];
   if (mapping.attrType == GX_NONE) {
     return vtx_attr(config, attr);
   }
+  if (config.nativeVertices) {
+    return native_attr_load(attr, mapping);
+  }
   auto buf = "vbuf"sv;
   auto offs = fmt::format("ubuf.vtx_start + {} * {}u + {}u", vidx, config.vtxStride, mapping.offset);
-  auto le = false; // Vertex buffer is always big endian (for now)
+  // Direct FIFO data is big endian; a record the FIFO processor de-indexed carries its array's byte order.
+  bool le = mapping.le;
   if (mapping.attrType == GX_INDEX8) {
     offs = fmt::format("ubuf.array_start[{}] + raw_fetch_u8_1(&{}, {}) * {}u", attr - GX_VA_POS, buf, offs,
                        mapping.stride);
@@ -734,7 +796,8 @@ auto attr_load(const ShaderConfig& config, GXAttr attr, std::string_view vidx) -
   }
   switch (attr) {
   case GX_VA_PNMTXIDX:
-    return fmt::format("(raw_fetch_u8_1(&{}, {}) / 3u)", buf, offs);
+    // GX matrix indices are six bits; the hardware ignores the top two.
+    return fmt::format("((raw_fetch_u8_1(&{}, {}) & 0x3fu) / 3u)", buf, offs);
   case GX_VA_TEX0MTXIDX:
   case GX_VA_TEX1MTXIDX:
   case GX_VA_TEX2MTXIDX:
@@ -743,7 +806,7 @@ auto attr_load(const ShaderConfig& config, GXAttr attr, std::string_view vidx) -
   case GX_VA_TEX5MTXIDX:
   case GX_VA_TEX6MTXIDX:
   case GX_VA_TEX7MTXIDX:
-    return fmt::format("raw_fetch_u8_1(&{}, {})", buf, offs);
+    return fmt::format("(raw_fetch_u8_1(&{}, {}) & 0x3fu)", buf, offs);
   case GX_VA_POS: {
     const auto posLoad = fetch_attr(mapping, buf, offs, le);
     if (mapping.cnt == 2) {
@@ -895,6 +958,43 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 
                      outputValue);
 }
 
+namespace {
+// gfx/stereo_multiview.hpp: the shader runs for both views of a two-layer eye pass. Its uniform binding
+// holds the draw's two eye copies back to back, `uniformStride` bytes apart, as the stereo replay stages
+// them (gfx/common.cpp prepare_stereo_replay_uniforms), and the vertex shader reads the view's copy.
+// The fragment shader reads the first: the eyes share everything it uses (TEV, fog, texture sizes).
+std::string to_multiview_source(const std::string& source, uint32_t uniformStride) {
+  std::string out = source;
+  bool complete = true;
+  const auto replace_once = [&](std::string_view from, std::string_view to) {
+    const size_t pos = out.find(from);
+    if (pos == std::string::npos) {
+      complete = false;
+      return;
+    }
+    out.replace(pos, from.size(), to);
+  };
+  replace_once("@group(1) @binding(0)\nvar<uniform> ubuf: Uniform;",
+               fmt::format("struct UniformEye {{\n    @size({}) u: Uniform,\n}};\n@group(1) @binding(0)\n"
+                           "var<uniform> ubuf_eyes: array<UniformEye, 2>;",
+                           uniformStride));
+  replace_once("fn vs_main(\n    @builtin(vertex_index) vidx: u32",
+               "fn vs_main(\n    @builtin(view_index) mv_view: u32,\n    @builtin(vertex_index) vidx: u32");
+  replace_once("    var out: VertexOutput;", "    var out: VertexOutput;\n    let ubuf = &ubuf_eyes[mv_view].u;");
+  const size_t fragment = out.find("fn fs_main(in: VertexOutput) -> ");
+  const size_t body = fragment != std::string::npos ? out.find(" {", fragment) : std::string::npos;
+  if (body == std::string::npos) {
+    complete = false;
+  } else {
+    out.insert(body + 2, "\n    let ubuf = &ubuf_eyes[0].u;");
+  }
+  if (!complete) {
+    Log.error("Multiview shader rewrite missed an anchor; the generated shader changed shape");
+  }
+  return "enable chromium_experimental_multiview;\n" + out;
+}
+} // namespace
+
 wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
   ZoneScoped;
   const auto hash = xxh3_hash(config);
@@ -948,14 +1048,29 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config) noexcept {
     }
     vidxAttr = "in_vidx"sv;
   } else if (config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) {
-    vtxXfrAttrsPre += "\n    let in_pnmtxidx = ubuf.current_pnmtx;";
+    // With a compacted matrix region the live matrix sits at compact slot 0 and build_uniform writes 0
+    // into current_pnmtx (shader_info.cpp). Spelling that constant out lets the GPU keep the one matrix
+    // in constant memory instead of indexing the array per vertex through a uniform load; on the
+    // Quest's Adreno the eye passes are bound by exactly that vertex-side memory traffic (a Luigi
+    // Circuit race: both eyes 7.5 -> 6.4 ms at the same draw count and clock, App GPU 10.1 -> 8.6 ms).
+    if (!info.matrixLayout.absolutePosRegion) {
+      vtxXfrAttrsPre += "\n    let in_pnmtxidx = 0u;";
+    } else {
+      vtxXfrAttrsPre += "\n    let in_pnmtxidx = ubuf.current_pnmtx;";
+    }
   }
 
   // Load vertex attributes
+  u32 nativeLocation = 0;
   for (GXAttr attr = GX_VA_PNMTXIDX; attr <= GX_VA_TEX7; attr = static_cast<GXAttr>(attr + 1)) {
     const auto attrType = config.attrs[attr].attrType;
     if (attrType == GX_NONE) {
       continue;
+    }
+    if (config.nativeVertices) {
+      // One vertex-stage input per attribute, in the order native_vertex::layout numbers them.
+      vtxInAttrs += fmt::format(",\n    @location({}) native_attr{}: {}", nativeLocation++, static_cast<u32>(attr),
+                                native_input_type(attr, config.attrs[attr]));
     }
     // in_pnmtxidx and in_pos written above for line mode
     if ((attr != GX_VA_PNMTXIDX && attr != GX_VA_POS) || config.lineMode == 0) {
@@ -2111,8 +2226,12 @@ fn fs_main(in: VertexOutput) -> {9} {{{6}{5}
 )""",
                                         uniBufAttrs, texBindings, vtxOutAttrs, vtxInAttrs, vtxXfrAttrs, fragmentFn,
                                         fragmentFnPre, vtxXfrAttrsPre, uniformPre, fragmentReturnType, fragmentReturn);
+  // The multiview variant indexes the pair of eye uniforms by the view (gfx/stereo_multiview.hpp); the
+  // pair's stride is the staged uniform's size at the device's uniform offset alignment.
+  const std::string multiviewSource =
+      config.multiview ? to_multiview_source(shaderSource, gfx::align_uniform(info.uniformSize)) : std::string{};
   wgpu::ShaderSourceWGSL wgslDescriptor{};
-  wgslDescriptor.code = shaderSource.c_str();
+  wgslDescriptor.code = config.multiview ? multiviewSource.c_str() : shaderSource.c_str();
   const auto label = fmt::format("GX Shader {:x}", hash);
   const auto shaderDescriptor = wgpu::ShaderModuleDescriptor{
       .nextInChain = &wgslDescriptor,

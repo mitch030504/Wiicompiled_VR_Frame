@@ -4,10 +4,12 @@
 
 #include "vr/steering_wheel.h"
 #include "vr/mkw_vr_item.h"
+#include "vr/vr_controls.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -73,6 +75,11 @@ struct FirstPersonAnchor {
     bool native_mesh_prepared = false;
     // Changes whenever the player's vehicle object does.
     uint64_t vehicle_identity = 0;
+    // The steering the vehicle turns with this frame, -1..1 with positive to
+    // the right, from whatever controller the game reads (mirrored in mirror
+    // cups, like the scene).
+    bool steering_valid = false;
+    float steering = 0.0f;
 };
 
 // ---------------------------------------------------------------------------
@@ -332,19 +339,15 @@ inline bool ComputeDriverEyeFromHead(const Mtx34& headWorld, const Mtx34& bodyWo
 
 // The neutral seated eye, accepted once eight consecutive safe samples agree
 // within two units of the first sample, then frozen until the driver or the
-// race changes, or a recenter asks for another calibration. Keep the previous
-// seat while waiting for a safe replacement.
+// race changes. A recenter keeps it: the character body's seated skeleton is
+// taken once from the same starting pose, and a head measured later, in a
+// driving pose, would put the view beside the drawn head.
 struct SeatedEyeReference {
     std::array<float, 3> value{}, candidate{};
     unsigned stable = 0;
     bool valid = false;
-    bool recalibrating = false;
-    void Recalibrate() noexcept {
-        stable = 0;
-        recalibrating = true;
-    }
     void Observe(const std::array<float, 3>& sample, bool safe, bool freeze) {
-        if (freeze && valid && !recalibrating) {
+        if (freeze && valid) {
             return;
         }
         if (!safe || !ValidSeatedEye(sample)) {
@@ -364,9 +367,34 @@ struct SeatedEyeReference {
         if (stable >= 8) {
             value = sample;
             valid = true;
-            recalibrating = false;
             stable = 8;
         }
+    }
+};
+
+// Which calls latch the race frame's seat (MkwVRFirstPersonUpdate). The race
+// draw observer latches once per draw, unless the character body's
+// ScnRoot::CalcView wrapper already latched for that draw. Every CalcView call
+// latches: a frame the game catches up on runs the simulation and CalcView
+// twice before it draws once, and its draws show the second step. Keyed to
+// draws, not to the display copy that commits the seat.
+struct SeatLatchClock {
+    uint64_t draws = 0;         // race draw observer calls so far
+    uint64_t latched_draw = 0;  // the draw the current latch was made for
+    uint64_t serial = 0;        // latches made, for work cached per latch
+    // `armed`: a latch is waiting for its commit; `same_camera`: it was made
+    // for the camera this call carries. True when the call latches.
+    bool Observe(bool draw_observer, bool armed, bool same_camera) noexcept {
+        const uint64_t draw = draws;
+        if (draw_observer) {
+            ++draws;
+            if (armed && same_camera && latched_draw == draw) {
+                return false;
+            }
+        }
+        latched_draw = draw;
+        ++serial;
+        return true;
     }
 };
 
@@ -548,11 +576,14 @@ void MkwVRFirstPersonConfigure(bool enabled, const FirstPersonHeadOffsets& offse
 // interpreted, shared by startup and the F10 settings bar.
 void MkwVRFirstPersonApplyConfiguredSettings() noexcept;
 
-// Arms the anchor for this guest frame. Call once per frame from the race draw
-// boundary, with the frame's own RaceCamera, or zero if none was seen. This
-// only latches; the anchor itself is computed by Commit below, because the
-// scene's camera matrix for the frame is not set until the draws run.
-void MkwVRFirstPersonUpdate(uint64_t guest_frame_index, uint32_t race_camera_address) noexcept;
+// Arms the anchor for this guest frame. Call from the race draw boundary, with
+// the frame's own RaceCamera, or zero if none was seen. This only latches; the
+// anchor itself is computed by Commit below, because the scene's camera matrix
+// for the frame is not set until the draws run. `draw_observer` is false for
+// the character body's ScnRoot::CalcView call, which comes first and latches
+// every time it runs (SeatLatchClock).
+void MkwVRFirstPersonUpdate(uint64_t guest_frame_index, uint32_t race_camera_address,
+                            bool draw_observer = true) noexcept;
 
 // Computes and publishes the anchor from the values the frame was drawn with.
 // Call from the producer's frame seal, after the draws and before the sealed
@@ -562,10 +593,6 @@ void MkwVRFirstPersonCommit() noexcept;
 
 // Drops every captured pointer and the held anchor. Call on race entry/exit.
 void MkwVRFirstPersonReset() noexcept;
-
-// Thread-safe request; the guest thread remeasures the cockpit on subsequent
-// neutral frames. Keeps the current seat until a replacement is ready.
-void MkwVRFirstPersonRecenter() noexcept;
 
 // Producer-side read. Thread-safe. A valid anchor is also what marks the mode
 // as engaged, and so what selects the first-person world scale: it is invalid
@@ -580,5 +607,30 @@ bool MkwVRReadSceneView(Mtx34& view) noexcept;
 // Guest-frame inventory snapshot, sampled at the race draw boundary. A
 // generation change invalidates any item retained by a prior race.
 HeldItem MkwVRFirstPersonGetHeldItem() noexcept;
+
+// Camera modes (vr_controls.h). Thread-safe.
+// What the race shows now: the game's camera outside races, through the intro
+// and, with bullet_bill_camera = "game", while the player is a Bullet Bill.
+CameraMode MkwVRGetCameraMode() noexcept;
+// The player's choice for the current race; through the intro, the camera the
+// race will start on.
+CameraMode MkwVRSelectedCameraMode() noexcept;
+// Switches the current race's camera, never saved; the next race starts on
+// [vr] first_person. Refused (false) outside races, during the intro and, for
+// first person, without a single local racer to sit in (split screen, the
+// attract demo, spectating). Call on the game thread: it reads the racer.
+bool MkwVRSetCameraMode(CameraMode mode) noexcept;
+// Whether a switch can show anything now (the same rules, from the last
+// readings); for feedback on other threads, such as the controllers' tick.
+bool MkwVRCameraSwitchAvailable() noexcept;
+// The race draw observer's count of local screens (RaceScene::GetScreenCount).
+void MkwVRFirstPersonObserveRaceScreens(uint32_t local_screens) noexcept;
+bool MkwVRInRace() noexcept;
+bool MkwVRRaceIntroActive() noexcept;
+
+// Character body (character_body_ik.inl): the game's character model draws
+// this hand (0 left, 1 right) for the current frame, so the cockpit draws no
+// VR hand there. Thread-safe.
+bool MkwVRCharacterHandActive(size_t hand) noexcept;
 
 } // namespace mkw::vr

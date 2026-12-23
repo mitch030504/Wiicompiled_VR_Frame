@@ -1,12 +1,15 @@
 #pragma once
+#include "staging_capacity.hpp"
 
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
+#include "../webgpu/rrm.hpp"
 
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -94,6 +97,12 @@ private:
   XXH3_state_t state;
 };
 
+namespace gfx {
+// A push past the end of a mapped staging region (ByteBuffer::resize on a buffer it does not own): the regions'
+// fill goes to the log before the process aborts, where it used to abort without a word.
+[[noreturn]] void staging_overflow_abort(size_t requested, size_t capacity) noexcept;
+} // namespace gfx
+
 class ByteBuffer {
 public:
   ByteBuffer() noexcept = default;
@@ -133,6 +142,7 @@ public:
   [[nodiscard]] uint8_t* data() noexcept { return m_data; }
   [[nodiscard]] const uint8_t* data() const noexcept { return m_data; }
   [[nodiscard]] size_t size() const noexcept { return m_length; }
+  [[nodiscard]] size_t capacity() const noexcept { return m_capacity; }
   [[nodiscard]] bool empty() const noexcept { return m_length == 0; }
 
   void append(const void* data, size_t size) {
@@ -207,7 +217,7 @@ private:
     }
     if (size > m_capacity) {
       if (!m_owned) {
-        abort();
+        gfx::staging_overflow_abort(size, m_capacity);
       }
       // Exponential expansion to avoid O(n^2) time complexity.
       size_t capacity = size;
@@ -227,14 +237,34 @@ private:
 namespace aurora::gfx {
 inline constexpr bool UseTextureBuffer = false;
 inline constexpr uint64_t UniformBufferSize = 25165824;  // 24mb
-inline constexpr uint64_t VertexBufferSize = 3145728;    // 3mb
-inline constexpr uint64_t IndexBufferSize = 2097152;     // 2mb
+// A frame's de-indexed records (command_processor.cpp deindex_plan) are four to eight times its FIFO bytes, and
+// the geometry cache's 32-bit indices twice the plain path's 16-bit ones; a mapped region cannot grow, so the
+// FIFO processor keeps to these (stage_plain_vertices) and sizes them for a race start with a cold cache.
+inline constexpr uint64_t VertexBufferSize = 8388608;    // 8mb
+inline constexpr uint64_t IndexBufferSize = 4194304;     // 4mb
 inline constexpr uint64_t StorageBufferSize = 8388608;   // 8mb
 inline constexpr uint64_t TextureUploadSize = 25165824;  // 24mb
 
 extern AuroraStats g_stats;
 extern uint32_t g_drawCallCount;
 extern uint32_t g_mergedDrawCallCount;
+// Why a draw started a new draw command instead of joining the previous one (gx/command_processor.cpp
+// handle_draw), counted only while g_countMergeBreaks is set (the Quest fpslog); a draw failing several
+// of the merge tests counts under each. g_sealedMergeBreaks is the sealed frame's copy, taken with
+// g_stats.
+struct MergeBreakCounts {
+  uint32_t stateDirty = 0;
+  uint32_t particleMotion = 0;
+  uint32_t orthographicStereo = 0;
+  uint32_t noPreviousDraw = 0;
+  uint32_t linesOrPoints = 0;
+  uint32_t vertexMotion = 0;
+  uint32_t instanced = 0;
+  uint32_t nativeWheel = 0;
+};
+extern MergeBreakCounts g_mergeBreaks;
+extern MergeBreakCounts g_sealedMergeBreaks;
+extern std::atomic<bool> g_countMergeBreaks;
 extern wgpu::Buffer g_vertexBuffer;
 extern wgpu::Buffer g_uniformBuffer;
 extern wgpu::Buffer g_indexBuffer;
@@ -243,6 +273,9 @@ extern wgpu::BindGroupLayout g_staticBindGroupLayout;
 extern wgpu::BindGroup g_staticBindGroup;
 extern wgpu::BindGroupLayout g_uniformBindGroupLayout;
 extern wgpu::BindGroup g_uniformBindGroup;
+// The same buffer bound for twice the uniform size: a multiview draw's pair of eye uniforms
+// (gfx/stereo_multiview.hpp).
+extern wgpu::BindGroup g_multiviewUniformBindGroup;
 
 using BindGroupRef = HashType;
 using PipelineRef = HashType;
@@ -296,6 +329,10 @@ struct ReplayTarget {
   wgpu::Extent3D size{};
   uint32_t msaaSamples = 1;
   wgpu::TextureFormat depthFormat = wgpu::TextureFormat::Depth32Float;
+  // The Apple Vision Pro's foveated eyes (webgpu/rrm.hpp): the rasterization rate map colorView is
+  // drawn through. size is then the map's logical screen, larger than the texture, and every
+  // viewport and scissor of the eye is in its pixels.
+  webgpu::rrm::MapRef rateMap;
 };
 
 struct StereoReplayEye {
@@ -325,6 +362,12 @@ struct StereoReplayFrame {
   // The immersive window (AuroraStereoFrame::window): each eye is masked to the
   // 2D layer's screen after its last draw (gfx/window_mask.hpp).
   bool window = false;
+  // Both eyes in one render pass over the eye targets' two layers (gfx/stereo_multiview.hpp): the
+  // views of both layers, and the foveated one while this frame's eyes are foveated.
+  bool multiview = false;
+  wgpu::TextureView multiviewColorView;
+  wgpu::TextureView multiviewFoveatedColorView;
+  wgpu::TextureView multiviewDepthView;
 };
 
 void end_frame(const wgpu::CommandEncoder& cmd);
@@ -371,8 +414,9 @@ bool prepare_late_stereo_replay(SealedFrame& frame, wgpu::CommandEncoder& cmd, c
 // Encode a sealed frame. Never touches the producer-visible recording state,
 // so this may run concurrently with the producer's FIFO drains.
 // `nativeRenderLastPass` limits the passes that do render work (texture bakes still run for every
-// pass): a headset never shows an immersive frame's native render, so encode_sealed_frame stops it
-// after the last pass whose EFB copy the eye replays sample.
+// pass): when nothing shows an immersive frame's native render (no headset does, nor a desktop
+// window mirroring the eyes or black), encode_sealed_frame stops it after the last pass whose EFB
+// copy the eye replays sample.
 void render(SealedFrame& frame, wgpu::CommandEncoder& cmd, int32_t interpolatedFrame = -1, bool finalize = true,
             int32_t nativeRenderLastPass = INT32_MAX);
 // Index of the last recorded pass that resolves an EFB copy other than the display copy, or -1
@@ -384,6 +428,10 @@ int32_t last_pass_feeding_replay(const SealedFrame& frame) noexcept;
 // mutated by stereo replay.
 void render_stereo_eye(SealedFrame& frame, wgpu::CommandEncoder& cmd,
                        const StereoReplayFrame& stereoFrame, uint32_t eye, bool finalize = false);
+// Both eyes at once through Vulkan multiview (StereoReplayFrame::multiview), what
+// render_stereo_eye does for each in one render pass over the two-layer targets.
+void render_stereo_eyes_multiview(SealedFrame& frame, wgpu::CommandEncoder& cmd,
+                                  const StereoReplayFrame& stereoFrame, bool finalize = false);
 // The immersive window's mask on an eye image that holds the duplicated mono
 // picture instead of a replay (a windowed frame whose stereo replay could not
 // be prepared), so the compositor never blends an undefined alpha channel.
@@ -423,6 +471,14 @@ bool get_stereo_skip_copy_clears() noexcept;
 // default and live, like the two above.
 void set_stereo_single_pass_eyes(bool value) noexcept;
 bool get_stereo_single_pass_eyes() noexcept;
+// GXState::deindexVertices for the next frames, latched at frame begin so a frame's draws agree (a change
+// re-resolves every pipeline, since the vertex layout is part of the shader config).
+void set_gx_deindex_vertices(bool value) noexcept;
+bool get_gx_deindex_vertices() noexcept;
+// GXState::nativeVertexInputRequested for the next frames: whether the geometry cache's lists may be drawn through
+// native vertex input (gx/native_vertex.hpp).
+void set_gx_native_vertex_input(bool value) noexcept;
+bool get_gx_native_vertex_input() noexcept;
 // Foveated rendering level for the immersive eyes (gfx/foveation.hpp Level). Live: the next frame's
 // eyes use it, provided the device has fragment density maps.
 void set_stereo_foveation(uint32_t level) noexcept;
@@ -435,6 +491,8 @@ void set_stereo_hud_screen(bool enabled, float width, float distance) noexcept;
 bool get_stereo_hud_screen_enabled() noexcept;
 // The screen's width and distance in world units, kept while the 2D layer is off it.
 void get_stereo_hud_screen_size(float& width, float& distance) noexcept;
+// The same screen with its height (from the presented aspect), as the immersive window uses it.
+void get_stereo_window_screen(float& halfWidth, float& halfHeight, float& distance) noexcept;
 
 // What the desktop window presents while a stereo provider is feeding a
 // headset. Live, and read once per presentation group by the frame worker.
@@ -456,6 +514,7 @@ enum class GpuTimingCategory : uint8_t {
   Mono,          // the native (desktop) render of the recorded GX passes
   EyeLeft,       // stereo replay of the left eye
   EyeRight,      // stereo replay of the right eye
+  Eyes,          // both eyes in one multiview pass (gfx/stereo_multiview.hpp)
   Interpolated,  // interpolated presentation slots
   VirtualScreen, // the 2D virtual screen built for each eye
   Panel,         // the in-headset settings panel
@@ -495,6 +554,23 @@ template <typename T>
 static Range push_indices(ArrayRef<T> data) {
   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T));
 }
+// 32-bit indices (the geometry cache's), 4-byte aligned in the same index staging.
+Range push_indices32(const uint32_t* data, size_t count);
+// The frame's vertex and index staging bytes still free (mapped regions of VertexBufferSize and IndexBufferSize
+// that cannot grow: a push past the end aborts).
+size_t vertex_staging_room() noexcept;
+size_t index_staging_room() noexcept;
+// What the frames' staging came to and what did not fit (command_processor.cpp), read and reset by the
+// fpslog: the high-water marks of the vertex and index regions, the frames whose draws stopped de-indexing
+// for want of vertex room (stage_plain_vertices) and the draws skipped because not even their FIFO bytes or
+// indices fit.
+struct StagingStats {
+  std::atomic<uint32_t> peakVertexBytes{0};
+  std::atomic<uint32_t> peakIndexBytes{0};
+  std::atomic<uint32_t> deindexStops{0};
+  std::atomic<uint32_t> skippedDraws{0};
+};
+extern StagingStats g_stagingStats;
 Range push_uniform(const uint8_t* data, size_t length);
 template <typename T>
 static Range push_uniform(const T& data) {
@@ -536,6 +612,20 @@ wgpu::BindGroup& find_bind_group(BindGroupRef id);
 wgpu::Sampler& sampler_ref(const wgpu::SamplerDescriptor& descriptor);
 
 uint32_t align_uniform(uint32_t value);
+uint64_t staging_uniform_bytes(uint64_t bytes);
+uint64_t staging_storage_bytes(uint64_t bytes);
+// Admission does not allocate. A false result requires a producer-side split.
+// Oversized operations fail before mutating the current draw/pass.
+bool staging_has_space(const StagingSizes& demand);
+void ensure_staging_space(const StagingSizes& demand);
+void split_staging_batch();
+uint64_t staging_epoch() noexcept;
+StagingSizes staging_usage() noexcept;
+StagingSizes staging_high_water() noexcept;
+uint64_t staging_split_count() noexcept;
+// Internal integration-test seam: never increases the physical allocation.
+void set_staging_capacity_limits_for_testing(const StagingSizes& limits);
+
 
 Vec2<uint32_t> get_render_target_size() noexcept;
 // Same value as get_render_target_size() outside a render pass, but never

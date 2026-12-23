@@ -114,6 +114,37 @@ bool aurora_get_stereo_skip_copy_clears();
 // pass per recorded pass.
 void aurora_set_stereo_single_pass_eyes(bool enabled);
 bool aurora_get_stereo_single_pass_eyes();
+// multiview draws both eyes of an immersive frame in one render pass over
+// two-layer eye targets (Vulkan multiview), each draw recorded and bound once
+// for both views. On by default and live; it needs a Dawn built with Aurora's
+// patches (the Quest build) on a device with the feature, which
+// aurora_stereo_multiview_available reports; elsewhere the eyes keep their
+// own passes.
+void aurora_set_stereo_multiview(bool enabled);
+bool aurora_get_stereo_multiview();
+bool aurora_stereo_multiview_available();
+
+// Indexed vertex attributes resolved on the CPU into flat, aligned records as
+// the FIFO is decoded, so the vertex shader reads one record instead of an
+// index and then an array element (the dependent fetch the Quest's Adreno
+// stalls on). Live; a frame's draws all follow one setting.
+void aurora_set_gx_deindex_vertices(bool enabled);
+bool aurora_get_gx_deindex_vertices();
+
+// Display lists that only draw (a model's shapes) are resolved once into
+// de-indexed records kept in a persistent GPU buffer of this many MiB, and
+// drawn from there while the guest-RAM write tracking says neither the list
+// nor its arrays changed; 0 (the default) keeps nothing. Needs
+// deindex_vertices. The buffer is created at its first use.
+void aurora_set_gx_geometry_cache_mb(uint32_t mb);
+// Asks for every cached list to go at the next frame begin (a race ends and
+// its course goes away). Any thread.
+void aurora_request_geometry_cache_clear(void);
+// Cached lists whose records map onto vertex formats are drawn through the
+// GPU's vertex-input stage instead of decoding the storage buffer in the
+// vertex shader; the rest keep the storage path. Needs the geometry cache.
+// Live.
+void aurora_set_gx_native_vertex_input(bool enabled);
 
 // Fixed foveated rendering of the immersive eyes: 0 off, 1 low, 2 medium, 3
 // high. Each eye's render pass runs under a fragment density map that shades
@@ -170,6 +201,14 @@ typedef enum {
 } AuroraStereoMirrorView;
 void aurora_set_stereo_mirror_view(AuroraStereoMirrorView view);
 AuroraStereoMirrorView aurora_get_stereo_mirror_view();
+
+// Apple Vision Pro, which has two displays: the headset's eyes while an immersive space runs the
+// OpenXR session, and otherwise the app's window, which hosts aurora_visionos_display_layer().
+// The host says when the headset is presenting (its session running) and when that window is on
+// screen; the flat image is presented only to a window on screen, and in full (a mono image,
+// whatever the mirror view) while the headset is not presenting. No effect elsewhere.
+void aurora_set_stereo_display_active(bool active);
+void aurora_set_display_layer_visible(bool visible);
 
 // Guest-RAM write tracking. `generation` changes whenever guest RAM covering a host range was
 // written (or returns AURORA_GUEST_WRITE_UNTRACKED); `notify` reports writes aurora made itself.

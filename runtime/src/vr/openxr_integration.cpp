@@ -5,6 +5,7 @@
 #endif
 
 #include "vr/openxr_integration.h"
+#include "vr/openxr_voice.h"
 
 #include "runtime_config.h"
 #include "gx_thread.h"
@@ -16,7 +17,10 @@
 #include "vr/mkw_vr_policy.h"
 #include "vr/mkw_vr_instrumentation.h"
 #include "vr/openxr_diagnostics.h"
+#include "vr/retrace_phase_lock.h"
+#include <aurora/eye_trace.h>
 #include <aurora/gfx.h>
+#include <SDL3/SDL_events.h>
 
 #include <algorithm>
 #include <array>
@@ -25,6 +29,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -44,6 +49,7 @@
 #elif defined(__ANDROID__)
 #include "vr/openxr_android.h"
 #include "vr/openxr_vulkan.h"
+#include "vr/openxr_vulkan_direct.h"
 #include <time.h>
 #include <unistd.h>
 #define XR_USE_TIMESPEC
@@ -53,6 +59,15 @@
 // Desktop Linux, SteamOS on the Steam Frame above all: the PC's same-device Vulkan backend, with
 // Dawn's own device bound to the session.
 #include "vr/openxr_vulkan_win32.h"
+#include <time.h>
+#define XR_USE_TIMESPEC
+#include <openxr/openxr_platform.h>
+#define MKW_OPENXR_GRAPHICS_BACKEND 1
+#define MKW_OPENXR_OVERLAPPED_FRAMES 1 // OpenXRWindowsVulkanBackend::OverlapFrames
+#elif defined(MKW_PLATFORM_VISIONOS)
+// Apple Vision Pro: the private CompositorServices provider (vr/visionos) stands in for the
+// OpenXR loader and runtime; Aurora renders with Dawn's Metal backend into its IOSurfaces.
+#include "vr/openxr_metal.h"
 #include <time.h>
 #define XR_USE_TIMESPEC
 #include <openxr/openxr_platform.h>
@@ -79,9 +94,10 @@ void ConfigurePolicy(bool enabled) noexcept {
     MkwVRPolicyConfig config{};
     config.enabled = enabled;
     config.immersive_races = !RuntimeConfigFile::VrFlatScreen();
+    config.race_intro_on_screen = RuntimeConfigFile::VrFlatRaceIntro();
     config.world_units_per_meter = RuntimeConfigFile::VrWorldUnitsPerMeter(500.0f);
     config.hud_distance_meters = RuntimeConfigFile::VrHudDistanceMeters(2.0f);
-    config.hud_width_meters = RuntimeConfigFile::VrHudWidthMeters(2.4f);
+    config.hud_width_meters = RuntimeConfigFile::VrHudWidthMeters();
     config.first_person_units_per_meter = RuntimeConfigFile::VrFirstPersonUnitsPerMeter();
     MkwVRPolicyConfigure(config);
     MkwVRInstrumentationInitialize();
@@ -94,8 +110,13 @@ void ConfigurePolicy(bool enabled) noexcept {
 #if defined(_WIN32)
 using GraphicsBackend = OpenXRWindowsBackend;
 
+#elif defined(MKW_PLATFORM_VISIONOS)
+using GraphicsBackend = OpenXRMetalBackend;
+inline constexpr const char* kGraphicsBackendName = "Metal";
 #elif defined(__ANDROID__)
-using GraphicsBackend = OpenXRVulkanBackend;
+// Direct presentation when [vr] direct_presentation and Aurora's Dawn allow it, else the
+// AHardwareBuffer bridge (openxr_vulkan_direct.h).
+using GraphicsBackend = OpenXRQuestVulkanBackend;
 inline constexpr const char* kGraphicsBackendName = "Vulkan";
 #else
 using GraphicsBackend = OpenXRWindowsVulkanBackend;
@@ -104,9 +125,10 @@ inline constexpr const char* kGraphicsBackendName = "Vulkan";
 
 // Whether the immersive window's eyes can be aimed through the window, so that only the window is
 // rendered: the backend has to show just the part of each eye image they fill. The Quest's shared
-// buffers and projection layer do; the PC backends copy whole eyes, so there the window's eyes stay
-// full size and are only masked.
-#if defined(__ANDROID__)
+// buffers and projection layer do, as does the Vision Pro's provider (the projection view's
+// imageRect is honoured); the PC backends copy whole eyes, so there the window's eyes stay full
+// size and are only masked.
+#if defined(__ANDROID__) || defined(MKW_PLATFORM_VISIONOS)
 inline constexpr bool kWindowShapedEyesSupported = true;
 #else
 inline constexpr bool kWindowShapedEyesSupported = false;
@@ -120,6 +142,22 @@ inline constexpr bool kScaledEyesSupported = false;
 #else
 inline constexpr bool kScaledEyesSupported = true;
 #endif
+// Whether something else shows the game while the session is not running. The Vision Pro's app
+// window does (menus and Flat Screen races are drawn there, and an immersive race falls back to it
+// when its space closes), so a session stop must not stall the game on the pipeline-cache store;
+// elsewhere nothing is displayed then and the store is made on the spot.
+#if defined(MKW_PLATFORM_VISIONOS)
+inline constexpr bool kWindowShowsGameWithoutSession = true;
+#else
+inline constexpr bool kWindowShowsGameWithoutSession = false;
+#endif
+
+// The session's running state, for the presentation policy and for Aurora, which on the Vision Pro
+// presents the flat image to the app's window whenever the headset is not presenting.
+void SetSessionActive(bool active) noexcept {
+    MkwVRPolicySetSessionActive(active);
+    aurora_set_stereo_display_active(active);
+}
 
 struct Quaternion {
     float x = 0.0f;
@@ -400,6 +438,15 @@ public:
         if (!BackendMatchesConfiguredGraphicsApi(aurora_config)) {
             return OpenXRStartupResult::Unavailable;
         }
+#if defined(MKW_HEADSET_STEAM_FRAME) && !defined(__ANDROID__)
+        // Without foveation, which needs tiles, the Frame's Mesa driver draws straight to memory
+        // instead of choosing between that and tiles pass by pass: the eyes then take the same time
+        // every frame (OPENXR.md, "Steam Frame performance"). Read by the driver when the runtime
+        // creates its Vulkan instance; the player's own TU_DEBUG wins.
+        if (RuntimeConfigFile::VrFoveation() == "off") {
+            setenv("TU_DEBUG", "sysmem", 0);
+        }
+#endif
 
         logger_ = [](OpenXRLogLevel level, std::string_view message) {
             const char* name = level == OpenXRLogLevel::Error ? "error" :
@@ -442,6 +489,12 @@ public:
         if (RuntimeConfigFile::VrEyeTrackedFoveation()) {
             config.optional_extensions.push_back("XR_EXT_eye_gaze_interaction");
         }
+        AddHandMeshExtensions(config);
+#elif defined(MKW_PLATFORM_VISIONOS)
+        // The provider binds Metal through its own XrGraphicsBindingMetalMKW; no
+        // graphics extension exists for it to advertise.
+        config.required_extensions = {};
+        config.optional_extensions = {"XR_KHR_convert_timespec_time", "XR_FB_display_refresh_rate"};
         AddHandMeshExtensions(config);
 #else
         // Either Vulkan binding extension is acceptable; the backend picks
@@ -487,8 +540,8 @@ public:
 #endif
         if (has_extension("XR_FB_display_refresh_rate")) {
             runtime_->LoadFunction("xrGetDisplayRefreshRateFB", &get_display_refresh_rate_);
-            runtime_->LoadFunction("xrEnumerateDisplayRefreshRatesFB", &enumerate_refresh_rates_);
-            runtime_->LoadFunction("xrRequestDisplayRefreshRateFB", &request_refresh_rate_);
+            runtime_->LoadFunction("xrEnumerateDisplayRefreshRatesFB", &enumerate_display_refresh_rates_);
+            runtime_->LoadFunction("xrRequestDisplayRefreshRateFB", &request_display_refresh_rate_);
         }
         if (has_extension("XR_EXT_performance_settings")) {
             runtime_->LoadFunction("xrPerfSettingsSetPerformanceLevelEXT", &set_performance_level_);
@@ -552,6 +605,13 @@ public:
         aurora_set_stereo_stop_at_display_copy(true);
         aurora_set_stereo_skip_copy_clears(false);
         aurora_set_stereo_single_pass_eyes(true);
+        aurora_set_stereo_multiview(RuntimeConfigFile::VrMultiview());
+        RT_LOG(RT_TAG_RUNTIME) << "OpenXR: Vulkan multiview "
+                               << (aurora_stereo_multiview_available()
+                                       ? (RuntimeConfigFile::VrMultiview() ? "on: both eyes in one render pass"
+                                                                           : "available but off ([vr] multiview)")
+                                       : "unavailable on this Dawn or device")
+                               << std::endl;
         WithdrawPublishedFrame();
         aurora_set_stereo_frame_provider(&OpenXRIntegration::ProvideStereoFrame, this);
         provider_registered_ = true;
@@ -611,7 +671,7 @@ public:
             ShutdownOrRetainGraphicsObjects();
         }
         running_.store(false, std::memory_order_release);
-        MkwVRPolicySetSessionActive(false);
+        SetSessionActive(false);
         // The converter reads runtime_; the pacing thread has stopped using it.
         diagnostics::SetDisplayTimeConverter({});
         backend_.reset();
@@ -619,8 +679,8 @@ public:
         prepared_ = false;
         convert_display_time_ = nullptr;
         get_display_refresh_rate_ = nullptr;
-        enumerate_refresh_rates_ = nullptr;
-        request_refresh_rate_ = nullptr;
+        enumerate_display_refresh_rates_ = nullptr;
+        request_display_refresh_rate_ = nullptr;
         set_performance_level_ = nullptr;
         headset_hz_.store(0, std::memory_order_relaxed);
         rendered_fps_.store(0, std::memory_order_relaxed);
@@ -635,10 +695,7 @@ public:
         ResetTrackingOrigin();
         applied_session_run_serial_ = 0;
         session_was_active_ = false;
-        refresh_rate_session_serial_ = 0;
-        requested_refresh_rate_ = 0;
-        session_start_refresh_rate_ = 0.0f;
-        refresh_rate_changed_ = false;
+        refresh_session_serial_ = 0;
     }
 
     bool IsRunning() const noexcept { return running_.load(std::memory_order_acquire); }
@@ -649,6 +706,12 @@ public:
 
     void SetFrameInterpolationFps(uint32_t target) noexcept {
         frame_interpolation_fps_.store(NormalizeFrameInterpolationFps(target), std::memory_order_relaxed);
+    }
+
+    void SetDisplayRefreshRate(uint32_t hz) noexcept {
+        if (RuntimeConfigFile::IsSupportedVrRefreshRate(hz)) {
+            requested_refresh_hz_.store(hz, std::memory_order_relaxed);
+        }
     }
 
     OpenXRFrameTiming FrameTiming() const noexcept {
@@ -695,6 +758,8 @@ public:
         return resolution;
     }
 
+    int64_t TakeRetraceNudge() noexcept { return retrace_nudge_.exchange(0, std::memory_order_relaxed); }
+
     void ServiceProducerFrameBoundary() noexcept {
         if (teardown_requested_.load(std::memory_order_acquire)) {
             Shutdown();
@@ -714,6 +779,8 @@ private:
 #if defined(_WIN32)
     AuroraBackend kRequiredAuroraBackend = BACKEND_D3D12;
     const char* kGraphicsBackendName = "D3D12";
+#elif defined(MKW_PLATFORM_VISIONOS)
+    static constexpr AuroraBackend kRequiredAuroraBackend = BACKEND_METAL;
 #else
     static constexpr AuroraBackend kRequiredAuroraBackend = BACKEND_VULKAN;
 #endif
@@ -857,70 +924,6 @@ private:
                                << (XR_SUCCEEDED(gpu) ? "set" : "refused") << " (" << gpu << ")" << std::endl;
     }
 
-    // [vr] refresh_rate (XR_FB_display_refresh_rate), asked of the runtime each time the session
-    // starts running and whenever the setting changes. The game renders 60 frames a second, so a
-    // display at 120 Hz shows each one for exactly two refreshes. 0 gives back the rate the session
-    // started at, if this changed it. A rate the runtime does not list, or declines (SteamVR may),
-    // is logged and the runtime keeps its own.
-    void ApplyRefreshRate(uint32_t requested, bool session_started) {
-        if (runtime_ == nullptr || !runtime_->HasSession()) {
-            return;
-        }
-        if (session_started) {
-            session_start_refresh_rate_ = 0.0f;
-            refresh_rate_changed_ = false;
-            if (get_display_refresh_rate_ != nullptr &&
-                XR_FAILED(get_display_refresh_rate_(runtime_->Session(), &session_start_refresh_rate_))) {
-                session_start_refresh_rate_ = 0.0f;
-            }
-        }
-        float target = static_cast<float>(requested);
-        if (requested == 0) {
-            if (!refresh_rate_changed_ || !(session_start_refresh_rate_ > 0.0f)) {
-                return;
-            }
-            target = session_start_refresh_rate_;
-        }
-        if (enumerate_refresh_rates_ == nullptr || request_refresh_rate_ == nullptr) {
-            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: display refresh rate " << target
-                                   << " Hz not requested: the runtime does not offer XR_FB_display_refresh_rate"
-                                   << std::endl;
-            return;
-        }
-        uint32_t count = 0;
-        XrResult result = enumerate_refresh_rates_(runtime_->Session(), 0, &count, nullptr);
-        std::vector<float> rates;
-        if (XR_SUCCEEDED(result) && count > 0) {
-            rates.resize(count);
-            result = enumerate_refresh_rates_(runtime_->Session(), count, &count, rates.data());
-            rates.resize(XR_SUCCEEDED(result) ? std::min<size_t>(count, rates.size()) : 0);
-        }
-        if (XR_FAILED(result) || rates.empty()) {
-            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: display refresh rate " << target
-                                   << " Hz not requested: the runtime lists no rates (" << result << ")" << std::endl;
-            return;
-        }
-        std::ostringstream available;
-        for (size_t i = 0; i < rates.size(); ++i) {
-            available << (i == 0 ? "" : "/") << rates[i];
-        }
-        const float rate = MatchDisplayRefreshRate(rates.data(), static_cast<uint32_t>(rates.size()), target);
-        if (rate == 0.0f) {
-            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: display refresh rate " << target
-                                   << " Hz is not offered (available " << available.str()
-                                   << " Hz); keeping the runtime's" << std::endl;
-            return;
-        }
-        const XrResult set = request_refresh_rate_(runtime_->Session(), rate);
-        if (XR_SUCCEEDED(set)) {
-            refresh_rate_changed_ = requested != 0;
-        }
-        RT_LOG(RT_TAG_RUNTIME) << "OpenXR: display refresh rate " << rate << " Hz "
-                               << (XR_SUCCEEDED(set) ? "requested" : "refused") << " (" << set << "; available "
-                               << available.str() << " Hz, session started at " << session_start_refresh_rate_
-                               << " Hz)" << std::endl;
-    }
-
     static bool ProvideStereoFrame(uint32_t, AuroraStereoFrame* output, void* userdata) {
         auto* self = static_cast<OpenXRIntegration*>(userdata);
         if (self == nullptr || output == nullptr) {
@@ -983,7 +986,7 @@ private:
                 return runtime_->PollEvents();
             });
             const bool session_active = runtime_->IsSessionRunning();
-            MkwVRPolicySetSessionActive(session_active);
+            SetSessionActive(session_active);
             const uint64_t session_run_serial = runtime_->SessionRunSerial();
             if (session_run_serial != applied_session_run_serial_) {
                 applied_session_run_serial_ = session_run_serial;
@@ -994,10 +997,16 @@ private:
                 session_was_active_ = session_active;
                 if (!session_active) {
                     ResetTrackingOrigin();
-                    // Nothing is displayed while the session is not running (the system menu,
-                    // the headset taken off), so the stall of a cache store is invisible here.
-                    // Waiting for it is deliberate: the process may be ended next.
-                    aurora_store_pipeline_caches();
+                    if (kWindowShowsGameWithoutSession) {
+                        // The game goes on in the app's window, which a blocking store would
+                        // freeze; the store is only asked for.
+                        aurora_request_pipeline_cache_store();
+                    } else {
+                        // Nothing is displayed while the session is not running (the system menu,
+                        // the headset taken off), so the stall of a cache store is invisible here.
+                        // Waiting for it is deliberate: the process may be ended next.
+                        aurora_store_pipeline_caches();
+                    }
                 }
             }
             if (events == OpenXREventStatus::ExitRequested) {
@@ -1018,14 +1027,7 @@ private:
                 WaitForStopOrDelay(std::chrono::milliseconds(5));
                 continue;
             }
-            // The configured refresh rate, at each session start and whenever it changes.
-            if (const uint32_t refresh_rate = RuntimeConfigFile::VrRefreshRate();
-                session_run_serial != refresh_rate_session_serial_ || refresh_rate != requested_refresh_rate_) {
-                const bool session_started = session_run_serial != refresh_rate_session_serial_;
-                refresh_rate_session_serial_ = session_run_serial;
-                requested_refresh_rate_ = refresh_rate;
-                ApplyRefreshRate(refresh_rate, session_started);
-            }
+            ApplyDisplayRefreshRate(session_run_serial);
 
             const MkwVRPolicySnapshot policy = MkwVRPolicyGetSnapshot();
             aurora_set_stereo_motion_logging(diagnostics::Enabled());
@@ -1079,11 +1081,13 @@ private:
 
             // Pipeline caches are stored where their stall is least visible: once when a race
             // ends, and by the compiler itself while the headset shows the virtual screen. Never
-            // mid-race, and a race on the virtual screen (Flat Screen mode) is still a race. The
-            // race-exit store runs on Aurora's thread: this one keeps submitting frames while
-            // Dawn holds its device to serialize, which is still a brief game stall.
-            const bool racing = immersive || (!policy.config.immersive_races &&
-                                              policy.scene.mode == VRSceneMode::Race);
+            // mid-race, and a race on the virtual screen (Flat Screen mode, or its intro under
+            // [vr] flat_race_intro) is still a race. The race-exit store runs on Aurora's thread:
+            // this one keeps submitting frames while Dawn holds its device to serialize, which is
+            // still a brief game stall.
+            const bool race_on_screen = !policy.config.immersive_races ||
+                                        (policy.config.race_intro_on_screen && policy.race_intro_pending);
+            const bool racing = immersive || (race_on_screen && policy.scene.mode == VRSceneMode::Race);
             if (!store_gate_set || racing != store_gate_racing) {
                 const bool left_race = store_gate_set && store_gate_racing && !racing;
                 store_gate_set = true;
@@ -1121,7 +1125,7 @@ private:
             OpenXRBackendFrame frame{};
             const OpenXRBeginStatus begin = backend_->BeginFrame(presentation, frame);
             if (begin == OpenXRBeginStatus::SessionNotRunning) {
-                MkwVRPolicySetSessionActive(false);
+                SetSessionActive(false);
                 continue;
             }
             if (begin == OpenXRBeginStatus::ExitRequested) {
@@ -1276,7 +1280,19 @@ private:
         aurora_set_pipeline_cache_idle_store(false);
         aurora_set_stereo_panel_layer(false);
         running_.store(false, std::memory_order_release);
-        MkwVRPolicySetSessionActive(false);
+        SetSessionActive(false);
+#if defined(MKW_HEADSET_STEAM_FRAME) && !defined(__ANDROID__)
+        // Closed from SteamVR's dashboard, or SteamVR itself is going away. There is no other screen
+        // to go on playing on, so quit the way the settings panel does.
+        if (!stop_.load(std::memory_order_acquire) && runtime_->ShouldExit()) {
+            RT_LOG(RT_TAG_RUNTIME) << "SteamVR asked the game to close; quitting" << std::endl;
+            SDL_Event quit{};
+            quit.type = SDL_EVENT_QUIT;
+            if (!SDL_PushEvent(&quit)) {
+                RT_LOG(RT_TAG_RUNTIME) << "Could not queue the quit request: " << SDL_GetError() << std::endl;
+            }
+        }
+#endif
         if (!stop_.load(std::memory_order_acquire)) {
             // A runtime/backend failure can happen while Aurora is submitting.
             // Ask the producer to reach a safe frame boundary, drain Aurora,
@@ -1290,10 +1306,11 @@ private:
 
     // One compositor cycle on the retained layer, with no frame left active. False on a fatal
     // backend or runtime failure (the error is recorded).
-    bool KeepAlive() {
-        const OpenXRBeginStatus status = backend_->KeepAliveCycle();
+    bool KeepAlive() { return CycleEnded(backend_->KeepAliveCycle()); }
+
+    bool CycleEnded(OpenXRBeginStatus status) {
         if (status == OpenXRBeginStatus::SessionNotRunning) {
-            MkwVRPolicySetSessionActive(false);
+            SetSessionActive(false);
             return true;
         }
         if (status == OpenXRBeginStatus::ExitRequested) {
@@ -1311,10 +1328,17 @@ private:
     // failure; a cycle that ends without a layer returns true and the loop tries again.
     bool RenderFirstCycle(OpenXRPresentation presentation, const MkwVRPolicySnapshot& policy, bool immersive,
                           uint32_t& consecutive_skips, bool& immersive_submission_logged) {
+        const bool repeat_frames = RuntimeConfigFile::VrRepeatFrames();
+#if MKW_OPENXR_OVERLAPPED_FRAMES
+        // The GPU needs several milliseconds after the eyes' commands are queued. The next packet does
+        // not wait for that, or the game's next frame would often find none to render. The compositor
+        // cycles that show the finished eyes are the repeats below.
+        const bool overlap = backend_->OverlapFrames(repeat_frames);
+#endif
         OpenXRBackendFrame packet{};
         const OpenXRBeginStatus prepared = backend_->PreparePacket(presentation, packet);
         if (prepared == OpenXRBeginStatus::SessionNotRunning) {
-            MkwVRPolicySetSessionActive(false);
+            SetSessionActive(false);
             return true;
         }
         if (prepared == OpenXRBeginStatus::ExitRequested) {
@@ -1356,7 +1380,6 @@ private:
         // game's and never fills refreshes in itself. The eyes are waited for until shortly before
         // the runtime's next wake: a repeat begun earlier would spend a refresh the new eyes could
         // still have made, and hold back the next packet past the game's next frame.
-        const bool repeat_frames = RuntimeConfigFile::VrRepeatFrames();
         const auto wait_ms = [&]() -> uint32_t {
             if (!repeat_frames) return 50;
             const XrDuration period = runtime_->LastWaitFramePeriod();
@@ -1422,11 +1445,32 @@ private:
             return KeepAlive();
         }
 
+#if MKW_OPENXR_OVERLAPPED_FRAMES
+        if (overlap) {
+            UpdateFrameTiming(packet.xr_frame);
+            if (diagnostics::Enabled()) {
+                NoteFrameDiagnostics(packet, immersive);
+            }
+            diagnostics::OnSubmission(true);
+            if (!CycleEnded(backend_->HandOverPacket(packet))) {
+                return false;
+            }
+            if (const auto ready = backend_->TakeEyesReadyTime()) {
+                NudgeRetrace(*ready, std::chrono::nanoseconds::zero()); // a finished frame makes the very next wake
+            }
+            NoteEyesSubmitted(immersive, consecutive_skips, immersive_submission_logged);
+            return true;
+        }
+#endif
+        if (repeat_frames) {
+            NudgeRetrace(std::chrono::steady_clock::now(), kRepeatFrameMargin);
+        }
+
         // The eyes are rendered: begin the compositor frame, complete the backend copy, end.
         OpenXRBackendFrame frame{};
         const OpenXRBeginStatus begin = backend_->BeginFrameForPacket(packet, frame);
         if (begin == OpenXRBeginStatus::SessionNotRunning) {
-            MkwVRPolicySetSessionActive(false);
+            SetSessionActive(false);
             return true;
         }
         if (begin == OpenXRBeginStatus::ExitRequested) {
@@ -1462,6 +1506,11 @@ private:
             }
             return consecutive_skips < kMaxConsecutiveSkips;
         }
+        NoteEyesSubmitted(immersive, consecutive_skips, immersive_submission_logged);
+        return true;
+    }
+
+    void NoteEyesSubmitted(bool immersive, uint32_t& consecutive_skips, bool& immersive_submission_logged) {
         consecutive_skips = 0;
         ++timing_submissions_;
         if (immersive && !immersive_submission_logged) {
@@ -1470,7 +1519,14 @@ private:
                                       "an OpenXR projection layer"
                                    << std::endl;
         }
-        return true;
+    }
+
+    // Keeps the game's next frames ready midway between two refreshes (vr/retrace_phase_lock.h).
+    void NudgeRetrace(std::chrono::steady_clock::time_point eyes_ready, std::chrono::nanoseconds margin) {
+        const std::chrono::nanoseconds since_wake = eyes_ready - runtime_->LastWaitFrameReturn();
+        retrace_nudge_.store(retrace_lock_.Observe(since_wake.count(), runtime_->LastWaitFramePeriod(),
+                                                   margin.count()),
+                             std::memory_order_relaxed);
     }
 
     // Also aims the immersive window's eyes through the window, in `source` itself, so that the layer
@@ -1484,6 +1540,10 @@ private:
         destination.frameToken = source.xr_frame.serial;
         destination.contentTag = content_tag;
         destination.displayTimeNanos = DisplayTimeNanos(source.xr_frame.predicted_display_time);
+        destination.displayPeriodNanos = source.xr_frame.predicted_display_period > 0
+                                             ? static_cast<uint64_t>(source.xr_frame.predicted_display_period)
+                                             : 0;
+        destination.exactDisplayTimes = source.exact_display_times;
         destination.mode = immersive ? AURORA_STEREO_FRAME_IMMERSIVE_REPLAY
                                       : AURORA_STEREO_FRAME_VIRTUAL_SCREEN;
         destination.window = immersive && source.presentation.immersive_window;
@@ -1494,6 +1554,7 @@ private:
         }
         if (!immersive) {
             last_immersive_ = false;
+            OpenXRPublishHeadRotation(nullptr);
             return;
         }
 
@@ -1537,27 +1598,43 @@ private:
                          lean_back_radians, destination.eyes[eye].viewFromCenter);
         }
         BuildEyeGaze(source, destination);
+        // Voice chat places race voices around the listener's head.
+        OpenXRPublishHeadRotation(destination.eyes[0].viewFromCenter);
         BuildCockpit(source, position_valid, units_per_meter, lean_back_radians, destination.cockpit);
+        if (aurora::eye_trace::enabled()) {
+            for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+                const auto& pose = source.xr_frame.views[eye].pose;
+                aurora::eye_trace::line("pub", "%llu,%lld,%u,%u,%u,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f",
+                                        static_cast<unsigned long long>(source.xr_frame.serial),
+                                        static_cast<long long>(source.xr_frame.predicted_display_time), eye,
+                                        destination.eyes[eye].width, destination.eyes[eye].height,
+                                        pose.position.x, pose.position.y, pose.position.z, pose.orientation.x,
+                                        pose.orientation.y, pose.orientation.z, pose.orientation.w);
+            }
+        }
     }
 
     // Eye-tracked foveation: where the eyes look, in each eye's own view (the views may be canted),
-    // from the gaze the input located for this packet's display time. Without a tracked gaze, or
+    // from the gaze the input located for this packet's display time, held through blinks. Without one, or
     // with the setting off, Aurora centres foveation on each eye's forward direction.
-    void BuildEyeGaze(const OpenXRBackendFrame& source, AuroraStereoFrame& destination) const noexcept {
-        XrQuaternionf gaze{};
-        if (input_ == nullptr || !RuntimeConfigFile::VrEyeTrackedFoveation() || !input_->EyeGaze(&gaze)) {
+    void BuildEyeGaze(const OpenXRBackendFrame& source, AuroraStereoFrame& destination) noexcept {
+        if (input_ == nullptr || !RuntimeConfigFile::VrEyeTrackedFoveation()) {
             return;
         }
-        bool valid = true;
-        for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
-            const XrQuaternionf& view = source.xr_frame.views[eye].pose.orientation;
-            const eye_gaze::Tangents seen =
-                eye_gaze::InEye({gaze.x, gaze.y, gaze.z, gaze.w}, {view.x, view.y, view.z, view.w});
-            valid = valid && seen.valid;
-            destination.gaze[eye][0] = seen.x;
-            destination.gaze[eye][1] = seen.y;
+        XrQuaternionf gaze{};
+        std::array<eye_gaze::Tangents, kOpenXREyeCount> seen{};
+        if (input_->EyeGaze(&gaze)) {
+            for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+                const XrQuaternionf& view = source.xr_frame.views[eye].pose.orientation;
+                seen[eye] = eye_gaze::InEye({gaze.x, gaze.y, gaze.z, gaze.w}, {view.x, view.y, view.z, view.w});
+            }
         }
-        destination.gazeValid = valid;
+        seen = blink_hold_.Update(seen, source.xr_frame.predicted_display_time);
+        for (uint32_t eye = 0; eye < kOpenXREyeCount; ++eye) {
+            destination.gaze[eye][0] = seen[eye].x;
+            destination.gaze[eye][1] = seen[eye].y;
+        }
+        destination.gazeValid = seen[0].valid && seen[1].valid;
     }
 
     // The first-person cockpit's hands and separate wheel, in the seated frame
@@ -1566,16 +1643,21 @@ private:
     void BuildCockpit(const OpenXRBackendFrame& source, bool position_valid, float units_per_meter,
                       float lean_back_radians, AuroraCockpit& cockpit) noexcept {
         cockpit.unitsPerMeter = units_per_meter;
+        cockpit.itemSize = RuntimeConfigFile::VrCockpitItemSize();
         const DrivingSnapshot driving = input_ != nullptr ? input_->Driving() : DrivingSnapshot{};
         if ((driving.hand_steering || RuntimeConfigFile::VrCockpitItemHand() != "off") &&
             !hand_meshes_loaded_ && runtime_ != nullptr) {
             hand_meshes_loaded_ = true;
-            // Tracked hands' trackers, when they exist, serve the mesh too.
+            // Tracked hands' trackers, when they exist, serve the mesh too. The
+            // Vision Pro has no runtime hand mesh: with its real arms hidden
+            // ([vr] real_arms off) the hands are drawn from their joints.
             const XrHandTrackerEXT trackers[2]{input_ != nullptr ? input_->HandTracker(0) : XR_NULL_HANDLE,
                                                input_ != nullptr ? input_->HandTracker(1) : XR_NULL_HANDLE};
             const bool loaded = LoadRuntimeHandMeshes(*runtime_, trackers);
             RT_LOG(RT_TAG_RUNTIME) << "[mkw-vr] cockpit hands: "
                                    << (loaded ? "the runtime's hand mesh" : "procedural gloves (no runtime hand mesh)")
+                                   << (RuntimeConfigFile::VrRealArmsShown() ? ", none drawn while the headset shows your own"
+                                                                            : "")
                                    << std::endl;
         }
         cockpit.active = driving.cockpit_active && position_valid && base_position_valid_ &&
@@ -1603,7 +1685,15 @@ private:
             auto& target = cockpit.hands[hand];
             const auto& from = driving.hands[hand];
             target.tracked = from.tracked;
+            // The Vision Pro composites the wearer's own arms over the race
+            // ([vr] real_arms, the app's upperLimbVisibility): those hands are
+            // posed for the item held over the palm but not drawn.
+            target.hidden = RuntimeConfigFile::VrRealArmsShown();
             target.held = from.held;
+            // Whether the character body draws this hand travels with the
+            // sealed frame (AuroraCockpitItem.characterHands, vi.cpp), which
+            // Aurora applies to the frame it replays.
+            target.characterHand = false;
             target.squeeze = from.squeeze;
             std::copy(from.seat_from_grip.begin(), from.seat_from_grip.end(), target.seatFromGrip);
             target.jointsValid = from.joints_valid && joints != nullptr && joints->valid[hand];
@@ -1706,7 +1796,6 @@ private:
     // this frame's head pose rather than the next one's.
     void ServiceRecenterRequest() noexcept {
         if (recenter_requested_.exchange(false, std::memory_order_acq_rel)) {
-            MkwVRFirstPersonRecenter();
             ResetTrackingOrigin();
         }
     }
@@ -1868,7 +1957,6 @@ private:
 
     void ApplyPendingReferenceSpaceChange(const OpenXRFrame& frame) noexcept {
         if (runtime_->ConsumeAppSpaceChangesThrough(frame.predicted_display_time)) {
-            MkwVRFirstPersonRecenter();
             ResetTrackingOrigin();
         }
     }
@@ -1880,6 +1968,75 @@ private:
         // The anchored menu screen is placed in the same space, so it is stale
         // for exactly the same reasons and is re-placed on the next frame.
         virtual_screen_pose_valid_ = false;
+    }
+
+    // [vr] refresh_rate, asked of the runtime once per session and again whenever the setting changes. 0 keeps the
+    // rate the session started at, or returns to it.
+    void ApplyDisplayRefreshRate(uint64_t session_run_serial) {
+        if (session_run_serial != refresh_session_serial_) {
+            refresh_session_serial_ = session_run_serial;
+            refresh_applied_ = kRefreshNotApplied;
+            refresh_changed_ = false;
+            session_start_hz_ = 0;
+            supported_refresh_rates_.clear();
+            if (get_display_refresh_rate_ != nullptr) {
+                (void)get_display_refresh_rate_(runtime_->Session(), &session_start_hz_);
+            }
+            uint32_t count = 0;
+            if (enumerate_display_refresh_rates_ != nullptr &&
+                XR_SUCCEEDED(enumerate_display_refresh_rates_(runtime_->Session(), 0, &count, nullptr)) && count > 0) {
+                supported_refresh_rates_.resize(count);
+                if (XR_FAILED(enumerate_display_refresh_rates_(runtime_->Session(), count, &count,
+                                                               supported_refresh_rates_.data()))) {
+                    count = 0;
+                }
+                supported_refresh_rates_.resize(count);
+            }
+            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: display refresh rates "
+                                   << (supported_refresh_rates_.empty() ? std::string("not listed by the runtime")
+                                                                       : FormatRefreshRates())
+                                   << "; the session started at " << session_start_hz_ << " Hz" << std::endl;
+        }
+        const uint32_t wanted = requested_refresh_hz_.load(std::memory_order_relaxed);
+        if (wanted == refresh_applied_) {
+            return;
+        }
+        refresh_applied_ = wanted;
+        if (wanted == 0 && !refresh_changed_) {
+            return; // the headset's own rate, untouched
+        }
+        const float target = wanted == 0 ? session_start_hz_ : static_cast<float>(wanted);
+        if (request_display_refresh_rate_ == nullptr || target <= 0.0f) {
+            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: this runtime cannot change the display refresh rate "
+                                      "(no XR_FB_display_refresh_rate); [vr] refresh_rate is ignored"
+                                   << std::endl;
+            return;
+        }
+        const float match = MatchDisplayRefreshRate(
+            supported_refresh_rates_.data(), static_cast<uint32_t>(supported_refresh_rates_.size()), target);
+        if (match == 0.0f) {
+            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: " << target << " Hz is not a display refresh rate this headset "
+                                   << "offers (" << FormatRefreshRates() << "); keeping the current one" << std::endl;
+            return;
+        }
+        const XrResult result = request_display_refresh_rate_(runtime_->Session(), match);
+        if (XR_FAILED(result)) {
+            RT_LOG(RT_TAG_RUNTIME) << "OpenXR: xrRequestDisplayRefreshRateFB(" << match << ") failed ("
+                                   << static_cast<int>(result) << ")" << std::endl;
+            return;
+        }
+        refresh_changed_ = wanted != 0;
+        RT_LOG(RT_TAG_RUNTIME) << "OpenXR: display refresh rate set to " << match << " Hz"
+                               << (wanted == 0 ? " (the rate the session started at)" : "") << std::endl;
+    }
+
+    std::string FormatRefreshRates() const {
+        std::ostringstream out;
+        for (size_t i = 0; i < supported_refresh_rates_.size(); ++i) {
+            out << (i ? ", " : "") << supported_refresh_rates_[i];
+        }
+        out << " Hz";
+        return out.str();
     }
 
     void SetInterpolationActive(bool active) noexcept {
@@ -2064,19 +2221,24 @@ private:
     std::atomic<float> rendered_fps_{0};
     std::chrono::steady_clock::time_point timing_start_ = std::chrono::steady_clock::now();
     uint32_t timing_submissions_ = 0;
+    RetracePhaseLock retrace_lock_; // pacing thread only
+    eye_gaze::BlinkHold blink_hold_; // pacing thread only
+    std::atomic<int64_t> retrace_nudge_{0};
     // [vr] adaptive_resolution: measured on the pacing thread, read where eyes are published.
     AdaptiveResolution adaptive_resolution_;
     std::atomic<float> adaptive_scale_{1.0f};
     PFN_xrGetDisplayRefreshRateFB get_display_refresh_rate_ = nullptr;
-    PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh_rates_ = nullptr;
-    PFN_xrRequestDisplayRefreshRateFB request_refresh_rate_ = nullptr;
+    PFN_xrEnumerateDisplayRefreshRatesFB enumerate_display_refresh_rates_ = nullptr;
+    PFN_xrRequestDisplayRefreshRateFB request_display_refresh_rate_ = nullptr;
+    // [vr] refresh_rate: wanted (any thread), and what this session was last asked (pacing thread).
+    static constexpr uint32_t kRefreshNotApplied = UINT32_MAX;
+    std::atomic_uint32_t requested_refresh_hz_{RuntimeConfigFile::VrRefreshRate()};
+    uint32_t refresh_applied_ = kRefreshNotApplied;
+    uint64_t refresh_session_serial_ = 0;
+    bool refresh_changed_ = false;
+    float session_start_hz_ = 0;
+    std::vector<float> supported_refresh_rates_;
     PFN_xrPerfSettingsSetPerformanceLevelEXT set_performance_level_ = nullptr;
-    // [vr] refresh_rate as last applied, the session run it was applied in, and the rate that run
-    // started at (pacing thread).
-    uint64_t refresh_rate_session_serial_ = 0;
-    uint32_t requested_refresh_rate_ = 0;
-    float session_start_refresh_rate_ = 0.0f;
-    bool refresh_rate_changed_ = false;
 #if defined(_WIN32)
     using ConvertDisplayTime = XrResult (XRAPI_PTR*)(XrInstance, XrTime, LARGE_INTEGER*);
 #else
@@ -2151,6 +2313,14 @@ void OpenXRServiceProducerFrameBoundary() noexcept {
 #endif
 }
 
+std::chrono::nanoseconds OpenXRTakeRetraceNudge() noexcept {
+#if MKW_OPENXR_GRAPHICS_BACKEND
+    return std::chrono::nanoseconds(OpenXRIntegration::Get().TakeRetraceNudge());
+#else
+    return std::chrono::nanoseconds::zero();
+#endif
+}
+
 bool OpenXRIsRunning() noexcept {
 #if MKW_OPENXR_GRAPHICS_BACKEND
     return OpenXRIntegration::Get().IsRunning();
@@ -2217,6 +2387,14 @@ void OpenXRSetFrameInterpolationFps(uint32_t target) noexcept {
     OpenXRIntegration::Get().SetFrameInterpolationFps(target);
 #else
     (void)target;
+#endif
+}
+
+void OpenXRSetDisplayRefreshRate(uint32_t hz) noexcept {
+#if MKW_OPENXR_GRAPHICS_BACKEND
+    OpenXRIntegration::Get().SetDisplayRefreshRate(hz);
+#else
+    (void)hz;
 #endif
 }
 

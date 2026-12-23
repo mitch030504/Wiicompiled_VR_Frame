@@ -156,7 +156,8 @@ public:
 
     static bool AnyHeld(const std::array<HandInputs, 2>& hands) noexcept {
         for (const HandInputs& hand : hands) {
-            if (hand.primary || hand.secondary || hand.menu || hand.thumbstick_click ||
+            if (hand.primary || hand.secondary || hand.face_x || hand.face_y || hand.menu ||
+                hand.thumbstick_click ||
                 hand.trigger > wii_remote::kPressThreshold || hand.squeeze > wii_remote::kPressThreshold) {
                 return true;
             }

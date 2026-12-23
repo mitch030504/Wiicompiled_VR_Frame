@@ -1,6 +1,7 @@
 package org.wiicompiled.quest.launcher
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.res.ColorStateList
 import android.graphics.drawable.Drawable
 import android.util.TypedValue
@@ -42,13 +43,17 @@ class SettingsPage(
     private val buildGame: () -> Unit,
     private val downloadModPack: () -> Unit,
     private val resetInstallation: () -> Unit,
+    private val microphoneAllowed: () -> Boolean,
+    private val requestMicrophone: () -> Unit,
 ) {
 
     enum class Tab(val label: Int) {
         Vr(R.string.settings_tab_vr),
+        Camera(R.string.settings_tab_camera),
         Graphics(R.string.settings_tab_graphics),
         Controls(R.string.settings_tab_controls),
         Audio(R.string.settings_tab_audio),
+        Voice(R.string.settings_tab_voice),
         Other(R.string.settings_tab_other),
         About(R.string.settings_tab_about),
     }
@@ -104,24 +109,25 @@ class SettingsPage(
         }
         when (tab) {
             Tab.Vr -> buildVr()
+            Tab.Camera -> buildCamera()
             Tab.Graphics -> buildGraphics()
             Tab.Controls -> buildControls()
             Tab.Audio -> buildAudio()
+            Tab.Voice -> buildVoice()
             Tab.Other -> buildOther()
             Tab.About -> buildAbout()
         }
         updateDependents(current)
     }
 
+    // Flat Screen mode keeps races on the menu screen, which none of the race view rows reach.
+    private val immersive = { c: TomlConfig -> !(c.bool("vr", "flat_screen") ?: false) }
+
+    // The immersive window is still the stereo race view, seen through the race HUD's screen.
+    private val window = { c: TomlConfig -> immersive(c) && (c.bool("vr", "immersive_window") ?: false) }
+
     private fun buildVr() {
-        // Flat Screen mode keeps races on the menu screen, which none of the race view rows reach.
-        val immersive = { c: TomlConfig -> !(c.bool("vr", "flat_screen") ?: false) }
-        // The immersive window is still the stereo race view, seen through the race HUD's screen.
-        val window = { c: TomlConfig -> immersive(c) && (c.bool("vr", "immersive_window") ?: false) }
-        val firstPerson = { c: TomlConfig -> immersive(c) && (c.bool("vr", "first_person") ?: false) }
-        // The steering wheel and hand steering belong to the cockpit seat.
-        val cockpit = { c: TomlConfig -> firstPerson(c) && stringIndex(c, "vr", "first_person_seat", SEATS) == 0 }
-        section(R.string.section_vr_camera) {
+        section(R.string.section_vr_races) {
             // One setting in two keys, read as runtime_config.h's VrRaceView reads them: Flat
             // Screen mode wins over the immersive window.
             choice(
@@ -139,12 +145,150 @@ class SettingsPage(
                     c.setBool("vr", "immersive_window", index == 1)
                 },
             )
+            // runtime_config.h's kVrFlatRaceIntroDefault is on: the intro plays on the menu
+            // screen and the race turns immersive at the countdown.
+            choice(
+                R.string.vr_race_intro, R.string.vr_race_intro_helper,
+                listOf(R.string.vr_race_view_immersive, R.string.vr_race_view_flat),
+                read = { if (it.bool("vr", "flat_race_intro") ?: true) 1 else 0 },
+                write = { c, index -> c.setBool("vr", "flat_race_intro", index == 1) },
+                enabledIf = immersive,
+            )
+        }
+        section(R.string.section_vr_headset) {
+            slider(
+                R.string.vr_render_scale, R.string.vr_render_scale_helper, 0.25, 2.0, 0.05,
+                read = { number(it, "vr", "render_scale", 0.25, 2.0, GameStorage.DEFAULT_RENDER_SCALE) },
+                format = { "%.2f×".format(it) },
+                write = { c, value -> c.setFloat("vr", "render_scale", value) },
+            )
+            choice(
+                R.string.vr_performance_level, R.string.vr_performance_level_helper,
+                listOf(
+                    R.string.vr_performance_level_boost, R.string.vr_performance_level_sustained_high,
+                    R.string.vr_performance_level_sustained_low, R.string.vr_performance_level_power_savings,
+                    R.string.vr_performance_level_default,
+                ),
+                read = { stringIndex(it, "vr", "performance_level", PERFORMANCE_LEVELS) },
+                write = { c, index -> c.setString("vr", "performance_level", PERFORMANCE_LEVELS[index]) },
+            )
+            choice(
+                R.string.vr_foveation, R.string.vr_foveation_helper,
+                listOf(
+                    R.string.vr_foveation_off, R.string.vr_foveation_low,
+                    R.string.vr_foveation_medium, R.string.vr_foveation_high,
+                ),
+                read = { stringIndex(it, "vr", "foveation", FOVEATION_LEVELS, FOVEATION_DEFAULT) },
+                write = { c, index -> c.setString("vr", "foveation", FOVEATION_LEVELS[index]) },
+            )
+            // runtime_config.h's kVrEyeTrackedFoveationDefault: on for the Steam Frame, whose eyes are
+            // tracked; off elsewhere, since Horizon OS asks for an eye tracking permission.
+            toggle(
+                R.string.vr_eye_tracked_foveation, R.string.vr_eye_tracked_foveation_helper,
+                read = { it.bool("vr", "eye_tracked_foveation") ?: BuildConfig.STEAM_FRAME },
+                write = { c, value -> c.setBool("vr", "eye_tracked_foveation", value) },
+                enabledIf = { stringIndex(it, "vr", "foveation", FOVEATION_LEVELS, FOVEATION_DEFAULT) != 0 },
+            )
+            choice(
+                R.string.vr_interpolation, R.string.vr_interpolation_helper,
+                listOf(activity.getString(R.string.vr_interpolation_off), activity.getString(R.string.vr_interpolation_auto), "72 FPS", "90 FPS", "120 FPS"),
+                read = { INTERPOLATION_FPS.indexOf(vrInterpolationFps(it)) },
+                write = { c, index -> c.setInteger("vr", "frame_interpolation_fps", INTERPOLATION_FPS[index]) },
+            )
+            choice(
+                R.string.vr_refresh_rate, R.string.vr_refresh_rate_helper,
+                listOf(activity.getString(R.string.vr_refresh_rate_default), "72 Hz", "80 Hz", "90 Hz", "120 Hz", "144 Hz"),
+                read = { REFRESH_RATES.indexOf(vrRefreshRate(it)) },
+                write = { c, index -> c.setInteger("vr", "refresh_rate", REFRESH_RATES[index]) },
+                custom = { "${vrRefreshRate(it)} Hz" },
+            )
+        }
+        section(R.string.section_vr_screen) {
+            // The immersive window is that screen and always carries the HUD.
+            toggle(
+                R.string.vr_hud_screen, R.string.vr_hud_screen_helper,
+                read = { it.bool("vr", "hud_virtual_screen") ?: true },
+                write = { c, value -> c.setBool("vr", "hud_virtual_screen", value) },
+                enabledIf = { immersive(it) && !window(it) },
+            )
+            slider(
+                R.string.vr_hud_distance, R.string.vr_hud_distance_helper, 0.5, 5.0, 0.1,
+                read = { number(it, "vr", "hud_distance_meters", 0.25, 10.0, 2.0) },
+                format = { "%.1f m".format(it) },
+                write = { c, value -> c.setFloat("vr", "hud_distance_meters", value) },
+            )
+            slider(
+                R.string.vr_hud_width, R.string.vr_hud_width_helper, 1.0, 6.0, 0.1,
+                read = { number(it, "vr", "hud_width_meters", 0.25, 20.0, HUD_WIDTH_DEFAULT) },
+                format = { "%.1f m".format(it) },
+                write = { c, value -> c.setFloat("vr", "hud_width_meters", value) },
+            )
+            // Horizon OS's XR_FB_passthrough; SteamVR on the Steam Frame has no such layer.
+            if (!BuildConfig.STEAM_FRAME) {
+                toggle(
+                    R.string.vr_passthrough, R.string.vr_passthrough_helper,
+                    read = { it.bool("vr", "passthrough") ?: true },
+                    write = { c, value -> c.setBool("vr", "passthrough", value) },
+                )
+            }
+        }
+        section(R.string.section_vr_reset) {
+            action(R.string.vr_reset, R.string.vr_reset_helper, R.string.vr_reset_button, enabled = true) {
+                confirmVrReset()
+            }
+        }
+    }
+
+    /**
+     * Every VR and Camera setting back to its default, as the in-headset panel's Reset VR settings
+     * does: the keys leave the file, so the game reads its own defaults, and the rows show them.
+     */
+    private fun confirmVrReset() {
+        AlertDialog.Builder(activity)
+            .setTitle(R.string.vr_reset_title)
+            .setMessage(R.string.vr_reset_message)
+            .setPositiveButton(R.string.vr_reset_button) { _, _ ->
+                val saved = store.update { config -> VR_PREFERENCE_KEYS.forEach { config.remove("vr", it) } }
+                if (!saved) {
+                    Toast.makeText(activity, R.string.settings_write_failed, Toast.LENGTH_LONG).show()
+                }
+                refresh()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun buildCamera() {
+        // first_person is only the camera a race starts on: a click switches any race into first
+        // person, so its rows apply whichever default is chosen.
+        val firstPerson = immersive
+        // The steering wheel, hand steering and the character body belong to the cockpit seat.
+        val cockpit = { c: TomlConfig -> firstPerson(c) && stringIndex(c, "vr", "first_person_seat", SEATS) == 0 }
+        // runtime_config.h's kVrBodyIkDefault is on; in the cockpit it replaces the driver hiding.
+        val characterBody = { c: TomlConfig -> cockpit(c) && (c.bool("vr", "body_ik") ?: true) }
+        section(R.string.section_vr_camera) {
+            slider(
+                R.string.vr_lean_back, R.string.vr_lean_back_helper, -45.0, 45.0, 1.0,
+                read = { number(it, "vr", "lean_back_degrees", -45.0, 45.0, 0.0) },
+                format = { "%.0f°".format(it) },
+                write = { c, value -> c.setFloat("vr", "lean_back_degrees", value) },
+                enabledIf = immersive,
+            )
+            // The default camera: each race shows the game's camera through its intro, then this one.
             choice(
                 R.string.vr_camera, R.string.vr_camera_helper,
                 listOf(R.string.vr_camera_chase, R.string.vr_camera_first_person),
-                read = { if (it.bool("vr", "first_person") == true) 1 else 0 },
+                // runtime_config.h's kVrFirstPersonDefault is first person.
+                read = { if (it.bool("vr", "first_person") ?: true) 1 else 0 },
                 write = { c, index -> c.setBool("vr", "first_person", index == 1) },
                 enabledIf = immersive,
+            )
+            choice(
+                R.string.vr_bullet_bill, R.string.vr_bullet_bill_helper,
+                listOf(R.string.vr_bullet_bill_inside, R.string.vr_bullet_bill_game),
+                read = { stringIndex(it, "vr", "bullet_bill_camera", BULLET_BILL_CAMERAS, BULLET_BILL_DEFAULT) },
+                write = { c, index -> c.setString("vr", "bullet_bill_camera", BULLET_BILL_CAMERAS[index]) },
+                enabledIf = firstPerson,
             )
             choice(
                 R.string.vr_rotation, R.string.vr_rotation_helper,
@@ -173,7 +317,8 @@ class SettingsPage(
                         c.setInteger("vr", "first_person_hidden_model", if (index == 1) 0L else -1L)
                     }
                 },
-                enabledIf = firstPerson,
+                // As in the in-headset settings, greyed out while the character body takes over.
+                enabledIf = { c -> firstPerson(c) && !characterBody(c) },
             )
             choice(
                 R.string.vr_seat, R.string.vr_seat_helper,
@@ -182,6 +327,33 @@ class SettingsPage(
                 write = { c, index -> c.setString("vr", "first_person_seat", SEATS[index]) },
                 enabledIf = firstPerson,
             )
+            // heurazy's character body: runtime_config.h's kVrBodyIkDefault is on and
+            // kVrBodyIkHandsOnlyDefault off.
+            toggle(
+                R.string.vr_body_ik, R.string.vr_body_ik_helper,
+                read = { it.bool("vr", "body_ik") ?: true },
+                write = { c, value -> c.setBool("vr", "body_ik", value) },
+                enabledIf = cockpit,
+            )
+            toggle(
+                R.string.vr_body_ik_hands_only, R.string.vr_body_ik_hands_only_helper,
+                read = { it.bool("vr", "body_ik_hands_only") ?: false },
+                write = { c, value -> c.setBool("vr", "body_ik_hands_only", value) },
+                enabledIf = characterBody,
+            )
+            // runtime_config.h's kVrBodyIkLeft/RightHandRollDefault (90, -90) and their -180..180 range.
+            for ((title, key, default) in listOf(
+                Triple(R.string.vr_body_ik_left_hand_roll, "body_ik_left_hand_roll", 90.0),
+                Triple(R.string.vr_body_ik_right_hand_roll, "body_ik_right_hand_roll", -90.0),
+            )) {
+                slider(
+                    title, R.string.vr_body_ik_hand_roll_helper, -180.0, 180.0, 5.0,
+                    read = { number(it, "vr", key, -180.0, 180.0, default) },
+                    format = { "%.0f°".format(it) },
+                    write = { c, value -> c.setFloat("vr", key, value) },
+                    enabledIf = characterBody,
+                )
+            }
             // runtime_config.h's kVrPlaceholderSteeringWheelDefault is off.
             toggle(
                 R.string.vr_placeholder_wheel, R.string.vr_placeholder_wheel_helper,
@@ -196,10 +368,27 @@ class SettingsPage(
                 write = { c, value -> c.setBool("vr", "hand_steering", value) },
                 enabledIf = cockpit,
             )
+            // The full-lock angles as sensitivities: runtime_config.h's kVrWheelDegreesMin/Max and
+            // their defaults, 45 and 45 (kVrWheelKartDegreesDefault and WheelTuning's bike angle).
+            val handSteering = { c: TomlConfig -> cockpit(c) && (c.bool("vr", "hand_steering") ?: true) }
+            slider(
+                R.string.vr_wheel_kart_sensitivity, R.string.vr_wheel_kart_sensitivity_helper, 20.0, 180.0, 5.0,
+                read = { number(it, "vr", "wheel_kart_degrees", 20.0, 180.0, 45.0) },
+                format = { "%.0f°".format(it) },
+                write = { c, value -> c.setFloat("vr", "wheel_kart_degrees", value) },
+                enabledIf = handSteering,
+            )
+            slider(
+                R.string.vr_wheel_bike_sensitivity, R.string.vr_wheel_bike_sensitivity_helper, 20.0, 180.0, 5.0,
+                read = { number(it, "vr", "wheel_bike_degrees", 20.0, 180.0, 45.0) },
+                format = { "%.0f°".format(it) },
+                write = { c, value -> c.setFloat("vr", "wheel_bike_degrees", value) },
+                enabledIf = handSteering,
+            )
             choice(
                 R.string.vr_cockpit_item_hand, R.string.vr_cockpit_item_hand_helper,
                 listOf(R.string.vr_item_left, R.string.vr_item_right, R.string.vr_item_off),
-                read = { stringIndex(it, "vr", "cockpit_item_hand", ITEM_HANDS) },
+                read = { stringIndex(it, "vr", "cockpit_item_hand", ITEM_HANDS, ITEM_HAND_DEFAULT) },
                 write = { c, index -> c.setString("vr", "cockpit_item_hand", ITEM_HANDS[index]) },
                 enabledIf = cockpit,
             )
@@ -208,100 +397,24 @@ class SettingsPage(
                 R.string.vr_cockpit_item_throw, R.string.vr_cockpit_item_throw_helper,
                 read = { it.bool("vr", "cockpit_item_throw") ?: true },
                 write = { c, value -> c.setBool("vr", "cockpit_item_throw", value) },
-                enabledIf = { c -> cockpit(c) && stringIndex(c, "vr", "cockpit_item_hand", ITEM_HANDS) != 2 },
+                enabledIf = { c -> cockpit(c) && stringIndex(c, "vr", "cockpit_item_hand", ITEM_HANDS, ITEM_HAND_DEFAULT) != 2 },
+            )
+            // runtime_config.h's kVrCockpitItemSizeDefault (0.2 m) and its 0.05..0.60 range.
+            slider(
+                R.string.vr_cockpit_item_size, R.string.vr_cockpit_item_size_helper, 0.05, 0.60, 0.01,
+                read = { number(it, "vr", "cockpit_item_size", 0.05, 0.60, 0.2) },
+                format = { "%.2f m".format(it) },
+                write = { c, value -> c.setFloat("vr", "cockpit_item_size", value) },
+                enabledIf = { c -> cockpit(c) && stringIndex(c, "vr", "cockpit_item_hand", ITEM_HANDS, ITEM_HAND_DEFAULT) != 2 },
             )
             // Tracked hands can show the item with stick steering as well.
             toggle(
                 R.string.vr_hand_tracking, R.string.vr_hand_tracking_helper,
-                read = { it.bool("vr", "hand_tracking") ?: false },
+                read = { it.bool("vr", "hand_tracking") ?: true },
                 write = { c, value -> c.setBool("vr", "hand_tracking", value) },
                 enabledIf = { c -> cockpit(c) && ((c.bool("vr", "hand_steering") ?: true) ||
-                    stringIndex(c, "vr", "cockpit_item_hand", ITEM_HANDS) != 2) },
+                    stringIndex(c, "vr", "cockpit_item_hand", ITEM_HANDS, ITEM_HAND_DEFAULT) != 2) },
             )
-            slider(
-                R.string.vr_lean_back, R.string.vr_lean_back_helper, -45.0, 45.0, 1.0,
-                read = { number(it, "vr", "lean_back_degrees", -45.0, 45.0, 0.0) },
-                format = { "%.0f°".format(it) },
-                write = { c, value -> c.setFloat("vr", "lean_back_degrees", value) },
-                enabledIf = immersive,
-            )
-        }
-        section(R.string.section_vr_headset) {
-            slider(
-                R.string.vr_render_scale, R.string.vr_render_scale_helper, 0.25, 2.0, 0.05,
-                read = { number(it, "vr", "render_scale", 0.25, 2.0, GameStorage.DEFAULT_RENDER_SCALE) },
-                format = { "%.2f×".format(it) },
-                write = { c, value -> c.setFloat("vr", "render_scale", value) },
-            )
-            choice(
-                R.string.vr_performance_level, R.string.vr_performance_level_helper,
-                listOf(
-                    R.string.vr_performance_level_boost, R.string.vr_performance_level_sustained_high,
-                    R.string.vr_performance_level_sustained_low, R.string.vr_performance_level_power_savings,
-                    R.string.vr_performance_level_default,
-                ),
-                read = { stringIndex(it, "vr", "performance_level", PERFORMANCE_LEVELS) },
-                write = { c, index -> c.setString("vr", "performance_level", PERFORMANCE_LEVELS[index]) },
-            )
-            choice(
-                R.string.vr_refresh_rate, R.string.vr_refresh_rate_helper,
-                listOf(activity.getString(R.string.vr_refresh_rate_headset), "72 Hz", "90 Hz", "120 Hz", "144 Hz"),
-                read = { REFRESH_RATES.indexOf(vrRefreshRate(it)) },
-                write = { c, index -> c.setInteger("vr", "refresh_rate", REFRESH_RATES[index]) },
-                custom = { "${vrRefreshRate(it)} Hz" },
-            )
-            choice(
-                R.string.vr_foveation, R.string.vr_foveation_helper,
-                listOf(
-                    R.string.vr_foveation_off, R.string.vr_foveation_low,
-                    R.string.vr_foveation_medium, R.string.vr_foveation_high,
-                ),
-                read = { stringIndex(it, "vr", "foveation", FOVEATION_LEVELS, FOVEATION_DEFAULT) },
-                write = { c, index -> c.setString("vr", "foveation", FOVEATION_LEVELS[index]) },
-            )
-            // runtime_config.h's kVrEyeTrackedFoveationDefault: on for the Steam Frame, whose eyes are
-            // tracked; off elsewhere, since Horizon OS asks for an eye tracking permission.
-            toggle(
-                R.string.vr_eye_tracked_foveation, R.string.vr_eye_tracked_foveation_helper,
-                read = { it.bool("vr", "eye_tracked_foveation") ?: BuildConfig.STEAM_FRAME },
-                write = { c, value -> c.setBool("vr", "eye_tracked_foveation", value) },
-                enabledIf = { stringIndex(it, "vr", "foveation", FOVEATION_LEVELS, FOVEATION_DEFAULT) != 0 },
-            )
-            choice(
-                R.string.vr_interpolation, R.string.vr_interpolation_helper,
-                listOf(activity.getString(R.string.vr_interpolation_off), activity.getString(R.string.vr_interpolation_auto), "72 FPS", "90 FPS", "120 FPS"),
-                read = { INTERPOLATION_FPS.indexOf(vrInterpolationFps(it)) },
-                write = { c, index -> c.setInteger("vr", "frame_interpolation_fps", INTERPOLATION_FPS[index]) },
-            )
-        }
-        section(R.string.section_vr_screen) {
-            // The immersive window is that screen and always carries the HUD.
-            toggle(
-                R.string.vr_hud_screen, R.string.vr_hud_screen_helper,
-                read = { it.bool("vr", "hud_virtual_screen") ?: true },
-                write = { c, value -> c.setBool("vr", "hud_virtual_screen", value) },
-                enabledIf = { immersive(it) && !window(it) },
-            )
-            slider(
-                R.string.vr_hud_distance, R.string.vr_hud_distance_helper, 0.5, 5.0, 0.1,
-                read = { number(it, "vr", "hud_distance_meters", 0.25, 10.0, 2.0) },
-                format = { "%.1f m".format(it) },
-                write = { c, value -> c.setFloat("vr", "hud_distance_meters", value) },
-            )
-            slider(
-                R.string.vr_hud_width, R.string.vr_hud_width_helper, 1.0, 6.0, 0.1,
-                read = { number(it, "vr", "hud_width_meters", 0.25, 20.0, 2.4) },
-                format = { "%.1f m".format(it) },
-                write = { c, value -> c.setFloat("vr", "hud_width_meters", value) },
-            )
-            // Horizon OS's XR_FB_passthrough; SteamVR on the Steam Frame has no such layer.
-            if (!BuildConfig.STEAM_FRAME) {
-                toggle(
-                    R.string.vr_passthrough, R.string.vr_passthrough_helper,
-                    read = { it.bool("vr", "passthrough") ?: true },
-                    write = { c, value -> c.setBool("vr", "passthrough", value) },
-                )
-            }
         }
     }
 
@@ -333,6 +446,23 @@ class SettingsPage(
                 R.string.graphics_gx_thread, R.string.graphics_gx_thread_helper,
                 read = { it.bool("video", "gx_thread") ?: true },
                 write = { c, value -> c.setBool("video", "gx_thread", value) },
+            )
+            // deindex_vertices is the first stage of the resident geometry cache; without it the cache
+            // and native vertex input stay out too (runtime_config.h).
+            toggle(
+                R.string.graphics_resident_geometry, R.string.graphics_resident_geometry_helper,
+                read = { it.bool("video", "deindex_vertices") ?: true },
+                write = { c, value -> c.setBool("video", "deindex_vertices", value) },
+            )
+            toggle(
+                R.string.graphics_direct_presentation, R.string.graphics_direct_presentation_helper,
+                read = { it.bool("vr", "direct_presentation") ?: true },
+                write = { c, value -> c.setBool("vr", "direct_presentation", value) },
+            )
+            toggle(
+                R.string.graphics_multiview, R.string.graphics_multiview_helper,
+                read = { it.bool("vr", "multiview") ?: true },
+                write = { c, value -> c.setBool("vr", "multiview", value) },
             )
         }
     }
@@ -382,6 +512,117 @@ class SettingsPage(
         }
     }
 
+    /**
+     * Voice chat ([voicechat], docs/voice-chat.md), here as well as in the game's Voice tab because
+     * the microphone is a runtime permission and the game runs in VR, where no prompt can show:
+     * turning voice chat on here asks for it at once.
+     */
+    private fun buildVoice() {
+        val voice = { c: TomlConfig -> c.bool("voicechat", "enabled") ?: false }
+        section(R.string.section_voice) {
+            toggle(
+                R.string.voice_enabled, R.string.voice_enabled_helper,
+                read = voice,
+                write = { c, value -> c.setBool("voicechat", "enabled", value) },
+                onChanged = { enabled -> if (enabled && !microphoneAllowed()) requestMicrophone() },
+            )
+            val allowed = microphoneAllowed()
+            action(
+                R.string.voice_microphone,
+                if (allowed) R.string.voice_microphone_allowed else R.string.voice_microphone_missing,
+                if (allowed) R.string.voice_microphone_allowed_button else R.string.voice_microphone_allow,
+                enabled = !allowed,
+                onClick = requestMicrophone,
+            )
+            choice(
+                R.string.voice_talk_mode, R.string.voice_talk_mode_helper,
+                listOf(R.string.voice_talk_activation, R.string.voice_talk_open, R.string.voice_talk_push),
+                read = { stringIndex(it, "voicechat", "talk_mode", TALK_MODES) },
+                write = { c, index -> c.setString("voicechat", "talk_mode", TALK_MODES[index]) },
+                enabledIf = voice,
+            )
+            slider(
+                R.string.voice_activation_level, R.string.voice_activation_level_helper, 1.0, 100.0, 1.0,
+                read = { number(it, "voicechat", "voice_activation_threshold", 1.0, 100.0, 25.0) },
+                format = { "%.0f".format(it) },
+                write = { c, value -> c.setInteger("voicechat", "voice_activation_threshold", value.roundToInt().toLong()) },
+                enabledIf = { voice(it) && stringIndex(it, "voicechat", "talk_mode", TALK_MODES) == 0 },
+            )
+            slider(
+                R.string.voice_output_volume, null, 0.0, 300.0, 5.0,
+                read = { number(it, "voicechat", "playback_volume", 0.0, 3.0, 1.0) * 100.0 },
+                format = { "%.0f%%".format(it) },
+                write = { c, value -> c.setFloat("voicechat", "playback_volume", value / 100.0) },
+                enabledIf = voice,
+            )
+            slider(
+                R.string.voice_microphone_volume, null, 25.0, 500.0, 5.0,
+                read = { number(it, "voicechat", "microphone_gain", 0.25, 5.0, 1.0) * 100.0 },
+                format = { "%.0f%%".format(it) },
+                write = { c, value -> c.setFloat("voicechat", "microphone_gain", value / 100.0) },
+                enabledIf = voice,
+            )
+            toggle(
+                R.string.voice_positional, R.string.voice_positional_helper,
+                read = { it.bool("voicechat", "positional") ?: true },
+                write = { c, value -> c.setBool("voicechat", "positional", value) },
+                enabledIf = voice,
+            )
+            choice(
+                R.string.voice_overlay, R.string.voice_overlay_helper,
+                listOf(R.string.voice_overlay_off, R.string.voice_overlay_local, R.string.voice_overlay_speakers,
+                       R.string.voice_overlay_both),
+                read = {
+                    (if (it.bool("voicechat", "overlay_local_status") ?: true) 1 else 0) or
+                        (if (it.bool("voicechat", "overlay_player_speakers") ?: true) 2 else 0)
+                },
+                write = { c, index ->
+                    c.setBool("voicechat", "overlay_local_status", (index and 1) != 0)
+                    c.setBool("voicechat", "overlay_player_speakers", (index and 2) != 0)
+                },
+                enabledIf = voice,
+            )
+            choice(
+                R.string.voice_mute_options, null,
+                listOf(R.string.voice_mute_none, R.string.voice_mute_everyone, R.string.voice_mute_friends,
+                       R.string.voice_mute_but_friends, R.string.voice_mute_teammates, R.string.voice_mute_but_teammates),
+                read = { c -> MUTE_PRESETS.indexOfFirst { key -> key != null && (c.bool("voicechat", key) ?: false) }.coerceAtLeast(0) },
+                write = { c, index ->
+                    for ((preset, key) in MUTE_PRESETS.withIndex()) {
+                        if (key != null) c.setBool("voicechat", key, preset == index)
+                    }
+                },
+                enabledIf = voice,
+            )
+            toggle(
+                R.string.voice_mute_new_players, null,
+                read = { it.bool("voicechat", "mute_new_players") ?: false },
+                write = { c, value -> c.setBool("voicechat", "mute_new_players", value) },
+                enabledIf = voice,
+            )
+        }
+        section(R.string.section_voice_processing) {
+            toggle(
+                R.string.voice_echo_cancellation, R.string.voice_echo_cancellation_helper,
+                read = { it.bool("voicechat", "platform_voice_processing") ?: true },
+                write = { c, value -> c.setBool("voicechat", "platform_voice_processing", value) },
+                enabledIf = voice,
+            )
+            toggle(
+                R.string.voice_noise_suppression, R.string.voice_noise_suppression_helper,
+                read = { it.bool("voicechat", "noise_suppression") ?: false },
+                write = { c, value -> c.setBool("voicechat", "noise_suppression", value) },
+                enabledIf = voice,
+            )
+            toggle(
+                R.string.voice_normalization, null,
+                read = { it.bool("voicechat", "normalization") ?: true },
+                write = { c, value -> c.setBool("voicechat", "normalization", value) },
+                enabledIf = voice,
+            )
+        }
+    }
+
     /** What the player's own files are and what makes them, as the PC launcher's Other tab does. */
     private fun buildOther() {
         section(R.string.section_about_storage) {
@@ -406,6 +647,7 @@ class SettingsPage(
                         activity.getString(R.string.about_game_ready, it.optString("builtBy"), it.optString("builtAt"))
                     } ?: activity.getString(R.string.about_game_missing)
                     GameLibrary.Status.Stale -> activity.getString(R.string.about_game_stale)
+                    GameLibrary.Status.PackChanged -> activity.getString(R.string.about_game_pack_changed)
                     GameLibrary.Status.Missing -> activity.getString(R.string.about_game_missing)
                 }
                 info(profile.title, gameText, stacked = true)
@@ -427,10 +669,15 @@ class SettingsPage(
             // Retro Rewind's pack is its own download, and the row says which version is installed.
             if (GameProfile.RetroRewind in GameProfile.available(activity)) {
                 val installed = RetroRewindPack.installedVersion(activity)
+                val latest = RetroRewindUpdates.latestKnown(activity)
                 info(
                     R.string.about_mod_pack,
-                    installed?.let { activity.getString(R.string.about_mod_pack_version, it) }
-                        ?: activity.getString(R.string.about_mod_pack_missing),
+                    when {
+                        installed == null -> activity.getString(R.string.about_mod_pack_missing)
+                        RetroRewindUpdates.updateAvailable(installed, latest) ->
+                            activity.getString(R.string.about_mod_pack_version_update, installed, latest)
+                        else -> activity.getString(R.string.about_mod_pack_version, installed)
+                    },
                     stacked = true,
                 )
                 action(
@@ -498,12 +745,16 @@ class SettingsPage(
             read: (TomlConfig) -> Boolean,
             write: (TomlConfig, Boolean) -> Unit,
             enabledIf: ((TomlConfig) -> Boolean)? = null,
+            onChanged: ((Boolean) -> Unit)? = null,
         ) {
             val control = Switch(activity).apply {
                 isChecked = read(config)
                 thumbTintList = checkedColors(R.color.neutral_50, R.color.neutral_300)
                 trackTintList = checkedColors(R.color.primary_400, R.color.neutral_600)
-                setOnCheckedChangeListener { _, checked -> commit { write(it, checked) } }
+                setOnCheckedChangeListener { _, checked ->
+                    commit { write(it, checked) }
+                    onChanged?.invoke(checked)
+                }
             }
             val row = row(title, helper, control)
             row.setOnClickListener { if (control.isEnabled) control.toggle() }
@@ -788,28 +1039,71 @@ class SettingsPage(
     private fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).roundToInt()
 
     private companion object {
+        /**
+         * runtime_config.h's kVrPreferenceKeys, which Reset VR settings removes: keep the two in
+         * step. It covers the settings only the in-headset panel shows as well.
+         */
+        val VR_PREFERENCE_KEYS = listOf(
+            // VR
+            "flat_screen", "immersive_window", "flat_race_intro", "render_scale", "performance_level", "foveation",
+            "frame_interpolation_fps", "frame_interpolation", "refresh_rate", "passthrough", "mirror_view",
+            "recenter_key", "hud_virtual_screen", "hud_distance_meters", "hud_width_meters",
+            // Camera
+            "lean_back_degrees", "first_person", "first_person_toggle_click", "bullet_bill_camera",
+            "first_person_seat", "cockpit_units_per_meter", "first_person_units_per_meter",
+            "first_person_head_up_meters", "first_person_head_forward_meters", "first_person_head_right_meters",
+            "first_person_rotation", "body_ik", "body_ik_hands_only", "body_ik_left_hand_roll",
+            "body_ik_right_hand_roll", "first_person_hide_driver", "first_person_hidden_model", "steering_wheel",
+            "native_steering_wheel", "placeholder_steering_wheel", "hand_steering", "wheel_kart_degrees",
+            "wheel_bike_degrees", "wheel_grab_distance", "wheel_grab_assist", "wheel_response",
+            "wheel_tracking_grace", "wheel_haptics", "cockpit_item_hand", "cockpit_item_throw",
+            "cockpit_item_size", "hand_tracking", "object_culling",
+        )
         val ROTATIONS = listOf("yaw", "yaw_pitch", "full")
 
         /** runtime_config.h's kVrFirstPersonRotationDefault. */
         val ROTATION_DEFAULT = ROTATIONS.indexOf("yaw_pitch")
         // The runtime's default ("cockpit") first.
         val SEATS = listOf("cockpit", "custom")
+        val BULLET_BILL_CAMERAS = listOf("inside", "game")
+
+        /** runtime_config.h's kVrBulletBillCameraDefault. */
+        val BULLET_BILL_DEFAULT = BULLET_BILL_CAMERAS.indexOf("game")
         val ITEM_HANDS = listOf("left", "right", "off")
+
+        /** runtime_config.h's kVrCockpitItemHandDefault. */
+        val ITEM_HAND_DEFAULT = ITEM_HANDS.indexOf("right")
         // The runtime's default ("boost") first: an absent key reads as index 0.
         val PERFORMANCE_LEVELS = listOf("boost", "sustained_high", "sustained_low", "power_savings", "default")
-        // runtime_config.h's kVrFoveationLevels, and its Quest default.
+        // runtime_config.h's kVrFoveationLevels, and its default: "medium" on the Steam Frame, "off" on the Quest.
         val FOVEATION_LEVELS = listOf("off", "low", "medium", "high")
-        val FOVEATION_DEFAULT = FOVEATION_LEVELS.indexOf("medium")
+        val FOVEATION_DEFAULT = FOVEATION_LEVELS.indexOf(if (BuildConfig.STEAM_FRAME) "medium" else "off")
         val CONTROLLER_MODES = listOf("wii_remote", "gamepad", "none")
         val INTERPOLATION_FPS = listOf(0L, 1L, 72L, 90L, 120L)
-        // [vr] refresh_rate choices, 0 being the headset's own rate.
-        val REFRESH_RATES = listOf(0L, 72L, 90L, 120L, 144L)
-        /** runtime_config.h's kVrRefreshRateDefault: 120 on the Steam Frame, the headset's own elsewhere. */
-        val REFRESH_RATE_DEFAULT = if (BuildConfig.STEAM_FRAME) 120L else 0L
+
+        /** runtime_config.h's VrFrameInterpolationFpsDefault(): Off on the Steam Frame and the Quest 1 and 2, else Auto. */
+        val INTERPOLATION_FPS_DEFAULT = if (BuildConfig.STEAM_FRAME || GameStorage.isEarlierQuest) 0L else 1L
+        // runtime_config.h [vr] refresh_rate; 0 is the headset's own rate.
+        val REFRESH_RATES = listOf(0L, 72L, 80L, 90L, 120L, 144L)
+
+        /** runtime_config.h's kVrRefreshRateDefault: 120 on the Steam Frame, 72 on the Quest. */
+        val REFRESH_RATE_DEFAULT = if (BuildConfig.STEAM_FRAME) 120L else 72L
+
+        /** runtime_config.h's kVrHudWidthMetersDefault. */
+        const val HUD_WIDTH_DEFAULT = 2.5
         val RESOLUTIONS = listOf(1.0, 1.5, 2.0, 3.0, 4.0)
         val SUPPORTED_RESOLUTIONS = listOf(0.0, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0)
         const val BLOOM_PATH = 0x10L
         const val UINT32_MAX = 0xFFFF_FFFFL
+        /** voice_chat.cpp's talk_mode values, in the order of the choice. */
+        val TALK_MODES = listOf("voice_activation", "open_mic", "push_to_talk")
+
+        /** MKW-VoiceChat's mute presets (one at a time), null for none. */
+        val MUTE_PRESETS = listOf(
+            null, "mute_everyone", "mute_only_friends", "mute_everyone_but_friends", "mute_teammates",
+            "mute_everyone_but_teammates",
+        )
+
         val VOLUMES = listOf(
             R.string.audio_master to "volume",
             R.string.audio_music to "music_volume",
@@ -837,13 +1131,13 @@ class SettingsPage(
 
         /** vr.refresh_rate where IsSupportedVrRefreshRate accepts it, else the runtime's default. */
         fun vrRefreshRate(config: TomlConfig): Long =
-            config.integer("vr", "refresh_rate")?.takeIf { it == 0L || it in 60L..240L } ?: REFRESH_RATE_DEFAULT
+            config.integer("vr", "refresh_rate")?.takeIf { it == 0L || it in 50L..240L } ?: REFRESH_RATE_DEFAULT
 
         /** vr.frame_interpolation_fps, with the legacy frame_interpolation switch and NormalizeFrameInterpolationFps. */
         fun vrInterpolationFps(config: TomlConfig): Long {
             val value = config.integer("vr", "frame_interpolation_fps")?.takeIf { it in 0L..UINT32_MAX }
                 ?: config.bool("vr", "frame_interpolation")?.let { if (it) 1L else 0L }
-                ?: 0L
+                ?: INTERPOLATION_FPS_DEFAULT
             return if (value in INTERPOLATION_FPS) value else 0L
         }
     }

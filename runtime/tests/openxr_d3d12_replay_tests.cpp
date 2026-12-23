@@ -107,6 +107,25 @@ void Complete(bool success = true) {
 #if defined(TEST_WINDOWS_VULKAN)
 AuroraDawnVulkanHooks hooks{};
 bool queue_locked = false;
+// The device functions of the GPU-completion fence, which only TestReleaseAfterGpu hands out.
+PFN_vkGetInstanceProcAddr device_functions = nullptr;
+bool gpu_busy = false;
+struct Fence {
+    bool queued = false;
+    bool done = false;
+};
+std::vector<Fence*> fences; // in the order they were queued
+uint32_t live_fences = 0;
+// The GPU finishes the oldest work it has.
+void FinishGpuFrame() {
+    for (Fence* fence : fences) {
+        if (!fence->done) {
+            fence->done = true;
+            return;
+        }
+    }
+    Require(false);
+}
 XrResult XRAPI_CALL Requirements(XrInstance, XrSystemId, XrGraphicsRequirementsVulkanKHR* out) {
     out->minApiVersionSupported = XR_MAKE_VERSION(1, 1, 0);
     out->maxApiVersionSupported = XR_MAKE_VERSION(1, 3, 0);
@@ -152,7 +171,7 @@ bool aurora_vulkan_win32_get_handles(AuroraDawnVulkanHandles* handles, int64_t* 
     Require(hooks.createInstance(hooks.userdata, nullptr, &instance, nullptr, &handles->instance) == VK_SUCCESS);
     Require(hooks.getPhysicalDevice(hooks.userdata, handles->instance, &handles->physicalDevice) == VK_SUCCESS);
     VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
-    Require(hooks.createDevice(hooks.userdata, nullptr, handles->physicalDevice, &device, nullptr, &handles->device) == VK_SUCCESS);
+    Require(hooks.createDevice(hooks.userdata, reinterpret_cast<void*>(device_functions), handles->physicalDevice, &device, nullptr, &handles->device) == VK_SUCCESS);
     *format = VK_FORMAT_R8G8B8A8_UNORM; return true;
 }
 void* aurora_vulkan_win32_lock_queue() { Require(!queue_locked); queue_locked = true; return &queue_locked; }
@@ -201,6 +220,36 @@ bool aurora_d3d12_disable_stereo_bridge() {
     bridge_enabled = false;
     return true; // Simulate a successful queue drain.
 }
+
+#if defined(TEST_WINDOWS_VULKAN)
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FakeDeviceProc(VkDevice, const char* name) {
+    const auto is = [name](const char* wanted) { return std::strcmp(name, wanted) == 0; };
+    if (is("vkGetDeviceQueue")) return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, uint32_t, uint32_t, VkQueue* out) {
+        *out = reinterpret_cast<VkQueue>(4); });
+    if (is("vkCreateFence")) return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, const VkFenceCreateInfo*,
+        const VkAllocationCallbacks*, VkFence* out) { ++live_fences; *out = (VkFence)new Fence; return VK_SUCCESS; });
+    if (is("vkDestroyFence")) return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, VkFence fence, const VkAllocationCallbacks*) {
+        --live_fences; fences.erase(std::remove(fences.begin(), fences.end(), (Fence*)fence), fences.end());
+        delete (Fence*)fence; });
+    if (is("vkResetFences")) return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, uint32_t, const VkFence* fence) {
+        Fence& reset = *(Fence*)*fence;
+        Require(!reset.queued || reset.done); // Never one the GPU still has to signal.
+        reset = {}; return VK_SUCCESS; });
+    if (is("vkQueueSubmit")) return reinterpret_cast<PFN_vkVoidFunction>(+[](VkQueue, uint32_t, const VkSubmitInfo*, VkFence fence) {
+        Require(queue_locked);
+        Fence* queued = (Fence*)fence;
+        *queued = {true, !gpu_busy};
+        fences.erase(std::remove(fences.begin(), fences.end(), queued), fences.end());
+        fences.push_back(queued); return VK_SUCCESS; });
+    if (is("vkWaitForFences")) return reinterpret_cast<PFN_vkVoidFunction>(+[](VkDevice, uint32_t, const VkFence* fence, VkBool32, uint64_t) {
+        const Fence& waited = *(Fence*)*fence;
+        Require(waited.queued && !queue_locked); return waited.done ? VK_SUCCESS : VK_TIMEOUT; });
+    return nullptr;
+}
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL FakeInstanceProc(VkInstance, const char* name) {
+    return std::strcmp(name, "vkGetDeviceProcAddr") == 0 ? reinterpret_cast<PFN_vkVoidFunction>(FakeDeviceProc) : nullptr;
+}
+#endif
 
 XrResult XRAPI_CALL xrCreateSwapchain(XrSession, const XrSwapchainCreateInfo* info, XrSwapchain* out) {
     ++create_attempts;
@@ -403,6 +452,106 @@ bool OpenXRRuntime::EndFrameWithoutLayers(const OpenXRFrame& frame) {
     return EndFrame(frame, nullptr, 0);
 }
 }
+
+#if defined(TEST_WINDOWS_VULKAN) && defined(__linux__)
+// SteamVR on the Steam Frame shows released images whether or not the GPU finished them.
+void TestReleaseAfterGpu() {
+    display_time = 0;
+    device_functions = FakeInstanceProc;
+    {
+        OpenXRRuntime runtime;
+        OpenXRD3D12Backend backend;
+        Require(backend.QueryGraphicsRequirements(runtime) && backend.BindAurora(runtime) && live_fences == 2);
+        OpenXRPresentation presentation;
+        OpenXRBackendFrame packet, frame;
+        for (int frames = 0; frames < 3; ++frames) {
+            Require(backend.PreparePacket(presentation, packet) == OpenXRBeginStatus::Ready);
+            const auto shown = displayed_content;
+            const auto before = releases;
+            gpu_busy = true;
+            Complete();
+            for (int cycle = 0; cycle < 3; ++cycle) {
+                Require(backend.WaitForSubmission(packet, 0) == OpenXRSubmissionStatus::Timeout);
+                Require(backend.BeginFrameForPacket(packet, frame) == OpenXRBeginStatus::Error);
+                Require(backend.KeepAliveCycle() == OpenXRBeginStatus::Ready);
+                Require(releases == before && (frames == 0 || displayed_content == shown));
+            }
+            FinishGpuFrame();
+            Require(backend.WaitForSubmission(packet, 0) == OpenXRSubmissionStatus::Success);
+            Require(backend.BeginFrameForPacket(packet, frame) == OpenXRBeginStatus::Ready);
+            Require(backend.CopyRenderedEyes(frame) == OpenXRSubmissionStatus::Success);
+            Require(backend.FinishFrame(frame, true) && releases == before + 2);
+            Require(displayed_content == packet.xr_frame.serial);
+        }
+
+        // Overlapped: the next packet is out while the GPU still works on this one.
+        const auto hand_over = [&] {
+            Require(backend.OverlapFrames(true));
+            Require(backend.PreparePacket(presentation, packet) == OpenXRBeginStatus::Ready);
+            Require(backend.HandOverPacket(frame) == OpenXRBeginStatus::Error); // not this one
+            Complete();
+            const uint64_t serial = packet.xr_frame.serial;
+            return serial;
+        };
+        const auto last = displayed_content;
+        auto before = releases;
+        const auto first = hand_over();
+        Require(backend.WaitForSubmission(packet, 0) == OpenXRSubmissionStatus::Success);
+        Require(backend.HandOverPacket(packet) == OpenXRBeginStatus::Ready);
+        Require(!backend.TakeEyesReadyTime());
+        const auto second = hand_over();
+        Require(backend.WaitForSubmission(packet, 0) == OpenXRSubmissionStatus::Timeout); // first still renders
+        Require(backend.KeepAliveCycle() == OpenXRBeginStatus::Ready);
+        Require(displayed_content == last && releases == before);
+        FinishGpuFrame();
+        Require(backend.WaitForSubmission(packet, 0) == OpenXRSubmissionStatus::Success);
+        Require(backend.TakeEyesReadyTime() && !backend.TakeEyesReadyTime());
+        // Handing over the second shows the first: no finished frame is skipped.
+        Require(backend.HandOverPacket(packet) == OpenXRBeginStatus::Ready);
+        Require(displayed_content == first && releases == before + 2);
+        Require(backend.KeepAliveCycle() == OpenXRBeginStatus::Ready);
+        Require(displayed_content == first && releases == before + 2);
+        FinishGpuFrame();
+        Require(backend.KeepAliveCycle() == OpenXRBeginStatus::Ready);
+        Require(displayed_content == second && releases == before + 4);
+
+        // A session that stops with eyes in flight takes up again without them.
+        before = releases;
+        hand_over();
+        Require(backend.HandOverPacket(packet) == OpenXRBeginStatus::Ready);
+        stop_session = true;
+        runtime.PollEvents();
+        Require(backend.PreparePacket(presentation, packet) == OpenXRBeginStatus::SessionNotRunning);
+        restart_session = true;
+        runtime.PollEvents();
+        FinishGpuFrame();
+        Require(backend.PreparePacket(presentation, packet) == OpenXRBeginStatus::Ready);
+        Require(layer_count == 0 && releases == before + 2);
+        Require(backend.TryCancelPendingPacket(packet));
+
+        // Without overlapping, a frame handed over before is still shown or replaced in order.
+        const auto third = hand_over();
+        Require(backend.HandOverPacket(packet) == OpenXRBeginStatus::Ready);
+        Require(!backend.OverlapFrames(false));
+        Require(backend.PreparePacket(presentation, packet) == OpenXRBeginStatus::Ready);
+        Complete();
+        Require(backend.WaitForSubmission(packet, 0) == OpenXRSubmissionStatus::Timeout);
+        FinishGpuFrame();
+        Require(backend.KeepAliveCycle() == OpenXRBeginStatus::Ready && displayed_content == third);
+        FinishGpuFrame();
+        Require(backend.BeginFrameForPacket(packet, frame) == OpenXRBeginStatus::Ready);
+        Require(backend.FinishFrame(frame, true) && displayed_content == packet.xr_frame.serial);
+
+        // Shutting down with eyes in flight leaves nothing behind.
+        hand_over();
+        Require(backend.HandOverPacket(packet) == OpenXRBeginStatus::Ready);
+        Require(backend.Shutdown());
+        gpu_busy = false;
+    }
+    Require(live_fences == 0 && live_swapchains == 0);
+    device_functions = nullptr;
+}
+#endif
 
 void TestRenderFirst() {
     display_time = 0;
@@ -766,6 +915,9 @@ void TestVirtualScreenContentRect() {
 }
 
 int main() {
+    #if defined(TEST_WINDOWS_VULKAN) && defined(__linux__)
+    TestReleaseAfterGpu();
+#endif
     TestRenderFirst();
     TestPanelLayer();
     TestRenderScale();

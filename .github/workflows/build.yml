@@ -5,6 +5,8 @@ on:
     branches: [main, openxr-work]
   pull_request:
   workflow_dispatch:
+  # frame-release.yml runs these tests before it publishes.
+  workflow_call:
 
 permissions:
   contents: read
@@ -62,4 +64,118 @@ jobs:
       - name: Test Frame installation and update file operations
         run: python3 -m unittest discover -s Launcher/tests -v
       - name: Check installer shell syntax
-        run: bash -n Launcher/steam-frame-install.sh Launcher/local-build.sh
+        run: |
+          # bash -n checks only its first argument.
+          git ls-files '*.sh' '*.command' | while read -r script; do bash -n "$script" || exit 1; done
+  frame_runtime:
+    name: Steam Frame runtime (ARM64 Linux, OpenXR)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install the development headers the Frame installer uses
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends pkg-config zlib1g-dev libvulkan-dev libx11-dev \
+            libx11-xcb-dev libxcb1-dev libxext-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libxss-dev \
+            libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev libgl-dev \
+            libgles-dev libdrm-dev libgbm-dev libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev \
+            libusb-1.0-0-dev
+      - name: Prepare the pinned toolchain
+        run: |
+          Launcher/prepare-portable-tools.sh --arch aarch64 --destination "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools/toolchain-aarch64/bin" >> "$GITHUB_PATH"
+      - name: Translate a synthetic game, build the runtime and run its tests
+        run: Launcher/test-recompilation.sh "$RUNNER_TEMP/recomp-test"
+
+  android_tests:
+    name: Android launcher tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Fetch the pinned SDL3 package
+        shell: pwsh
+        run: ./android/Prepare-QuestDependencies.ps1
+      - name: Run the unit tests
+        working-directory: android
+        run: bash gradlew --no-daemon testModernQuestDebugUnitTest testSteamFrameDebugUnitTest --continue
+
+  platform_tests:
+    name: Host platform (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Configure without graphics dependencies or game assets
+        run: >-
+          cmake -S runtime -B build-platform -G Ninja
+          -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          -DMKW_BUILD_PRODUCTS=OFF -DMKW_PLATFORM_TESTS_ONLY=ON
+
+      - name: Build and run host-platform tests
+        run: |
+          cmake --build build-platform --parallel 3
+          ctest --test-dir build-platform --output-on-failure
+
+  macos_substrate:
+    name: macOS arm64 (configure + substrate tests)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          submodules: recursive
+
+      - name: Test macOS app dependency packaging
+        shell: bash
+        run: bash Launcher/macos/test-publish-app.command
+
+      - name: Configure native runtime
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          cmake -S runtime -B build-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DMKW_BUILD_PRODUCTS=OFF
+          grep -qx 'CMAKE_OSX_DEPLOYMENT_TARGET:STRING=12.0' \
+            build-macos/CMakeCache.txt
+
+      - name: Build macOS portability targets
+        shell: bash
+        run: |
+          cmake --build build-macos --target \
+            mkw_platform_paths_tests \
+            mkw_runtime_config_tests \
+            mkw_nand_save_tests \
+            mkw_nand_settings_tests \
+            mkw_sc_serial_tests \
+            mkw_input_expr_tests \
+            mkw_motion_trick_tests \
+            mkw_bluetooth_controller_tests \
+            mkw_macos_native_compile \
+            mkw_macos_context_abi_tests \
+            mkw_macos_host_context_tests \
+            mkw_macos_guest_flat_memory_tests \
+            mkw_macos_external_audio_tests
+
+      - name: Test execution substrate
+        shell: bash
+        # Only what the step above builds; the VR and voice tests run in the other jobs.
+        run: >-
+          ctest --test-dir build-macos --output-on-failure --no-tests=error
+          -R '^mkw_(platform_paths|runtime_config|nand_save|nand_settings|sc_serial|input_expr|motion_trick|bluetooth_controller|macos_[a-z_]+)_tests$'

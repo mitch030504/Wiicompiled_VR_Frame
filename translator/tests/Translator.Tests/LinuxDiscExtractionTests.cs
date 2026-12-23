@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using WiiCompiled.Setup.Common;
 using WiiCompiled.Setup.Linux;
 using Xunit;
 
@@ -10,6 +11,32 @@ public sealed class LinuxDiscExtractionTests
     {
         public void Progress(string stage, string message, int percent) { }
         public void Diagnostic(string line) { }
+    }
+
+    [Fact]
+    public void UninstallKeepsFilesItDidNotInstall()
+    {
+        var root = Directory.CreateTempSubdirectory("linux-uninstall-test-").FullName;
+        try
+        {
+            foreach (var own in new[] { "WiiCompiled", "cacert.pem", "wii_bootstrap/a.bin", "photos/mine.jpg" })
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, own))!);
+                File.WriteAllText(Path.Combine(root, own), "x");
+            }
+            var record = new ProductInstallRecord { InstallDirectory = root };
+            WiiCompiled.Setup.Linux.Program.RemoveInstalledFiles(record);
+            Assert.True(File.Exists(Path.Combine(root, "WiiCompiled")));
+
+            record.ExecutableName = "WiiCompiled";
+            WiiCompiled.Setup.Linux.Program.RemoveInstalledFiles(record);
+            Assert.Equal([Path.Combine(root, "photos")], Directory.GetFileSystemEntries(root));
+
+            Directory.Delete(Path.Combine(root, "photos"), recursive: true);
+            WiiCompiled.Setup.Linux.Program.RemoveInstalledFiles(record);
+            Assert.False(Directory.Exists(root));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
     }
 
     [Theory]
@@ -47,7 +74,7 @@ public sealed class LinuxDiscExtractionTests
             };
             using var cancellation = new CancellationTokenSource();
             if (mode == "cancelled") cancellation.CancelAfter(TimeSpan.FromMilliseconds(200));
-            var task = DiscTool.ValidateAndExtractAsync("disc.iso", manifest, assets, root, tool, new Reporter(), cancellation.Token);
+            var task = DiscTool.ValidateAndExtractAsync("disc.iso", [manifest], assets, root, tool, new Reporter(), cancellation.Token);
             if (mode == "valid")
             {
                 await task;

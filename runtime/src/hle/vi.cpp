@@ -12,7 +12,9 @@
 #include "fiber_manager.h"
 #include "platform/host_platform.h"
 #include "runtime_log.h"
+#include "perf_stats.h"
 #include "runtime_config.h"
+#include "voice_chat.h"
 #include "vr/mkw_vr_first_person.h"
 #include "vr/mkw_vr_policy.h"
 #include "vr/openxr_integration.h"
@@ -152,22 +154,22 @@ ViState g_vi;
 
 
 // Guest-side state addresses used by the SDK's VI globals.
-constexpr uint32_t kViInitializedFlagAddr   = 0x80386b38;
-constexpr uint32_t kViTvFormatAddr          = 0x80386ba8;
-constexpr uint32_t kViRenderWidthAddr       = 0x80350864;
-constexpr uint32_t kViRenderHeightAddr      = 0x80350866;
-constexpr uint32_t kViXfbWidthAddr          = 0x80350872;
-constexpr uint32_t kViXfbHeightAddr         = 0x8035087c;
-constexpr uint32_t kViRetraceCountAddr      = 0x80386be4; // matches VIWaitForRetrace/handler
-constexpr uint32_t kViTimingGuardAddr       = 0x80386b44;
-constexpr uint32_t kViPreRetraceCallback    = 0x80386bb8;
-constexpr uint32_t kViPostRetraceCallback   = 0x80386bb4;
-constexpr uint32_t kViNextFrameBufferAddr   = 0x80386ba0;
-constexpr uint32_t kViNextFrameBufferHwAddr = 0x80350890;
-constexpr uint32_t kViRetraceQueueAddr      = 0x80386bc0; // Thread queue for VIWaitForRetrace
+const uint32_t kViInitializedFlagAddr   = MKW_GADDR(80386b38);
+const uint32_t kViTvFormatAddr          = MKW_GADDR(80386ba8);
+const uint32_t kViRenderWidthAddr       = MKW_GADDR(80350864);
+const uint32_t kViRenderHeightAddr      = MKW_GADDR(80350866);
+const uint32_t kViXfbWidthAddr          = MKW_GADDR(80350872);
+const uint32_t kViXfbHeightAddr         = MKW_GADDR(8035087c);
+const uint32_t kViRetraceCountAddr      = MKW_GADDR(80386be4); // matches VIWaitForRetrace/handler
+const uint32_t kViTimingGuardAddr       = MKW_GADDR(80386b44);
+const uint32_t kViPreRetraceCallback    = MKW_GADDR(80386bb8);
+const uint32_t kViPostRetraceCallback   = MKW_GADDR(80386bb4);
+const uint32_t kViNextFrameBufferAddr   = MKW_GADDR(80386ba0);
+const uint32_t kViNextFrameBufferHwAddr = MKW_GADDR(80350890);
+const uint32_t kViRetraceQueueAddr      = MKW_GADDR(80386bc0); // Thread queue for VIWaitForRetrace
 
 // EGG::BaseSystem::sSystem pointer - must be non-null before post-retrace callback is valid
-constexpr uint32_t kEggSSystemAddr = 0x80386F60;
+const uint32_t kEggSSystemAddr = MKW_GADDR(80386F60);
 
 std::chrono::microseconds IntervalForFormat(uint32_t tvFormat) {
     // NTSC-ish defaults to 60 Hz; PAL uses 50 Hz.
@@ -180,6 +182,7 @@ constexpr std::chrono::microseconds kFinalSpinWindow{500};
 
 void SleepPreciselyUntil(Clock::time_point deadline, bool finishWithSpin = false,
                          std::chrono::microseconds spinWindow = 750us) {
+    PerfStats::WaitScope wait;
     const auto now = Clock::now();
     if (now >= deadline) {
         return;
@@ -281,6 +284,7 @@ static std::atomic<bool> s_inAdvanceRetrace{false};
 // hasValidXfb/g_auroraFrameActive flags; a retrace-context present fired from them would
 // end the freshly pre-warmed empty frame and show it as a black frame group.
 static std::atomic<bool> s_presentSequenceActive{false};
+static std::atomic<unsigned long long> s_presentedFrames{0};
 
 void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool serviceAurora) {
     // Prevent re-entry - this can happen if OSWakeupThread triggers SelectThread
@@ -323,7 +327,8 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         g_vi.fieldOdd = !g_vi.fieldOdd;
         g_vi.currentFrameBuffer = g_vi.nextFrameBuffer;
         currentFb = g_vi.currentFrameBuffer;
-        g_vi.lastRetrace = retraceStamp;
+        // In a headset the next retrace may move a few microseconds to stay in step with its refreshes.
+        g_vi.lastRetrace = retraceStamp + mkw::vr::OpenXRTakeRetraceNudge();
         retraceValue = g_vi.retraceCount;
         preCb = g_vi.preRetraceCallback;
         postCb = g_vi.postRetraceCallback;
@@ -425,6 +430,10 @@ bool AdvanceDueRetraces(CpuContext* ctx, int maxToProcess, bool serviceAurora)
 }
 
 } // namespace
+
+unsigned long long VI_HLE_PresentedFrameCount() noexcept {
+    return s_presentedFrames.load(std::memory_order_relaxed);
+}
 
 // Force one retrace boundary to pass, whether or not its wall-clock deadline
 // has arrived, so the guest's retrace callbacks (AsyncDisplay's counters and
@@ -642,6 +651,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     struct SequenceGuard {
         ~SequenceGuard() { s_presentSequenceActive.store(false, std::memory_order_release); }
     } sequenceGuard;
+    s_presentedFrames.fetch_add(1, std::memory_order_relaxed);
     Clock::time_point paceDeadline{};
     bool paceThisFrame = false;
     GxPresentRecord record;
@@ -701,6 +711,9 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
 
     mkw::vr::OpenXRServiceProducerFrameBoundary();
     const SceneAnchorPublication anchor = PublishVrSceneAnchor();
+    // Voice chat reads the room and, in races, where the other karts are relative to this frame's
+    // camera and seat. One atomic load while voice chat is off.
+    VoiceChat::OnFramePresented(anchor.valid ? anchor.anchor.data() : nullptr, anchor.unitsPerMeter);
     record.anchor = anchor.anchor;
     record.anchorValid = anchor.valid;
     record.view = anchor.view;
@@ -711,7 +724,10 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         const auto hand = RuntimeConfigFile::VrCockpitItemHand();
         record.cockpitItem = {item.race_generation, item.id, item.count,
                               static_cast<uint8_t>(hand == "right" ? 1 : hand == "off" ? 2 : 0),
-                              item.valid && hand != "off"};
+                              item.valid && hand != "off",
+                              static_cast<uint8_t>((mkw::vr::MkwVRCharacterHandActive(0) ? 1u : 0u) |
+                                                   (mkw::vr::MkwVRCharacterHandActive(1) ? 2u : 0u)),
+                              item.use_mark};
     }
     // Latch the current policy safety state into this exact Aurora job. The
     // asynchronous worker may ask for an XR packet after the guest has already
@@ -732,6 +748,7 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         s_lastPacedRetraceCount = g_vi.retraceCount;
     }
     settings_overlay::AdvancePresentedFrame();
+    PerfStats::OnFramePresented();
     if (presentedXfb) {
         std::lock_guard<std::mutex> lock(g_viMutex);
         g_vi.hasValidXfb = false;
@@ -1020,7 +1037,7 @@ extern "C" void VIGetCurrentLine_HLE_801bac48(CpuContext* ctx)
         last = g_vi.lastRetrace;
     }
     const auto now = Clock::now();
-    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - last);
+    const auto elapsed = std::max(0us, std::chrono::duration_cast<std::chrono::microseconds>(now - last));
     uint32_t line = 0;
     if (interval.count() > 0 && height > 0) {
         const uint64_t scaled = static_cast<uint64_t>(elapsed.count()) * height;

@@ -41,17 +41,59 @@ against the backend-neutral vocabulary in `runtime/include/vr/openxr_backend.h`
 | Platform | Backend | Binding |
 | --- | --- | --- |
 | Windows | `OpenXRD3D12Backend` (`openxr_d3d12.cpp`) | Dawn's own D3D12 device and queue are bound to the session; eyes are copied on that queue. |
-| Android | `OpenXRVulkanBackend` (`openxr_vulkan.cpp`) | The backend creates its **own** `VkInstance`/`VkDevice` through the OpenXR runtime; Dawn and that device meet on `AHardwareBuffer`s. |
+| Android | `OpenXRQuestVulkanBackend` (`openxr_vulkan_direct.cpp`): direct presentation through `OpenXRVulkanDirectBackend` by default, the two-device bridge `OpenXRVulkanBackend` (`openxr_vulkan.cpp`) when `[vr] direct_presentation` is off or Dawn lacks the hooks | Direct: Dawn's own `VkDevice` and queue, created through the OpenXR runtime, are bound to the session and the eyes are drawn straight into the swapchain images. Bridge: the backend creates its **own** `VkInstance`/`VkDevice` through the runtime; Dawn and that device meet on `AHardwareBuffer`s. |
 
 The D3D12 types keep their old names through aliases, so `openxr_d3d12_replay_tests`
 and the desktop code did not change.
 
-### Why a second Vulkan device
+### Direct presentation
 
-The pinned Dawn package (`v20260603.191052`) exposes only `VkInstance` from its
-Vulkan backend, no `VkDevice`, `VkQueue` or queue family, and it will not enable
-the device extensions the OpenXR runtime demands. Binding Dawn's device to the
-session is therefore impossible without a patched Dawn. Instead:
+Since 2026-10-07 the Quest binds Dawn's own Vulkan device to the session, as
+the Windows Vulkan binding does (`OPENXR.md`, "Windows Vulkan"), and the Metroid
+Prime port did after it. `OpenXRVulkanDirectBackend::QueryGraphicsRequirements`
+installs the hooks of the patched Dawn's Vulkan ABI
+(`aurora-main/patches/dawn/aurora_vulkan_interop.inc`, `AuroraDawnVulkan*`,
+which the Quest's Dawn has carried since the foveation work) before Aurora
+creates its device, so Dawn's `VkInstance` and `VkDevice` come from
+`xrCreateVulkanInstanceKHR` and `xrCreateVulkanDeviceKHR` (Vulkan 1.2 and the
+timeline-semaphore feature are asked for, as on Windows). `BindAurora` then
+hands Dawn's instance, physical device, device and graphics queue to
+`xrCreateSession`, creates the eye swapchains in the sRGB sibling of Aurora's
+UNORM format, and installs Aurora's direct stereo sink
+(`aurora-main/lib/webgpu/vulkan_direct_interop.cpp`): each acquired swapchain
+`VkImage` is wrapped once as a Dawn texture (`AuroraDawnVulkanWrap`) and the
+eye is drawn into it with the same full-screen triangle as the bridge below,
+decoding to the sRGB attachment, inside the frame worker's command buffer right
+after the eye passes; after the submit, `AuroraDawnVulkanRelease` returns the
+images to the colour-attachment layout on the same queue and the XR thread
+releases them. Nothing crosses devices, so there are no fences: ordering is the
+queue's. The OpenXR rule that the runtime may use the queue only in
+`xrBeginFrame`, `xrEndFrame`, `xrAcquireSwapchainImage` and
+`xrReleaseSwapchainImage` is honoured by taking Dawn's device lock around
+exactly those calls (and swapchain creation and destruction), never across
+`xrWaitFrame` or `xrWaitSwapchainImage`.
+
+Measured on the same automated Luigi Circuit race (player idle, `render_scale`
+0.8, GPU at 492 MHz, 60 FPS; the binding is chosen at start, so three rounds
+of alternating launches, each captured for a minute): the compositor's
+`App=` GPU time went from 8.2 ms with the bridge to 5.1 ms, `GPU%` from 0.57
+to 0.38, `CPU&GPU=` latency from 9.0 to 5.3 ms and `CPU%` from 0.52 to 0.45,
+while Aurora's own eye timings stayed within their launch-to-launch spread:
+the saving is the bridge's `vkCmdCopyImage` on the second device and its
+fences, which Prime had measured at about 2.6 ms for both eyes. Screenshots of
+the two bindings are identical.
+`[vr] direct_presentation` (the settings page's "Direct to headset") turns it
+off, and a Dawn without the hooks (`Build-Quest.ps1 -StockDawn`) or a runtime
+without `XR_KHR_vulkan_enable2` falls back on its own, both logged as
+`direct presentation unavailable (...)`; the bridge below then takes over.
+
+### The shared-buffer bridge, the fallback
+
+Before that, and still when direct presentation is off: the stock pinned Dawn
+package (`v20260603.191052`) exposes only `VkInstance` from its Vulkan backend,
+no `VkDevice`, `VkQueue` or queue family, and it will not enable the device
+extensions the OpenXR runtime demands. Binding Dawn's device to the session is
+impossible without the patched Dawn. Instead:
 
 1. `xrCreateVulkanInstanceKHR` / `xrCreateVulkanDeviceKHR` (`XR_KHR_vulkan_enable2`,
    with an `XR_KHR_vulkan_enable` fallback that queries the extension lists)
@@ -61,9 +103,12 @@ session is therefore impossible without a patched Dawn. Instead:
    (`VK_ANDROID_external_memory_android_hardware_buffer`).
 3. Aurora imports the same buffers as Dawn shared texture memory
    (`SharedTextureMemoryAHardwareBuffer`) and, inside the frame worker's
-   command buffer, copies each replayed eye into the buffer
+   command buffer, draws each replayed eye into the buffer with one
+   full-screen triangle that loads the eye's texels
    (`aurora-main/lib/webgpu/vulkan_interop.cpp`, the twin of
    `d3d12_interop.cpp` and registered through the same stereo sink).
+   `CopyTextureToTexture` remains only for a buffer Dawn cannot render into:
+   on Adreno a transfer copy is the slow path (below).
 4. Ordering across the two devices uses Android sync file descriptors:
    Dawn's `EndAccess` exports a `SharedFenceSyncFD` the OpenXR device waits on
    before its `vkCmdCopyImage` into the acquired swapchain image, and the copy
@@ -88,12 +133,16 @@ next frame is tried; only work that may have been queued with no completion
 marker, a lost device above all, ends the session. Three hundred skipped copies
 in a row end it too.
 
-The cost is one extra GPU copy per eye per frame, a few hundred microseconds
-at Quest eye resolutions; the benefit is that the bridge needs nothing from
-Dawn beyond its public API, and the OpenXR device outlives Aurora's, which is
-exactly the failure DolphinXR hit on Vulkan when a game's device was destroyed
-under the compositor. (The Quest's Dawn carries Aurora's patches for foveated
-rendering only; see below.)
+The cost is one extra pass per eye per frame on Dawn's side and the
+`vkCmdCopyImage` on the runtime's (the 3.1 ms above); the benefit is that the
+bridge needs nothing from Dawn beyond its public API, and the OpenXR device
+outlives Aurora's, which is exactly the failure DolphinXR hit on Vulkan when a
+game's device was destroyed under the compositor. Dawn's side was a transfer
+copy too until 2026-10-07: the Metroid Prime port, on this renderer, measured a
+transfer copy of both eyes into the runtime's images at about 2.6 ms a frame
+against 0.4 ms for a draw, and here the draw took 0.2 to 0.6 ms of App GPU
+time off a Luigi Circuit race at `render_scale` 0.8 (measured below). The same
+blitter (`aurora-main/lib/webgpu/eye_blitter.hpp`) serves both bindings.
 
 `gpu.cpp` steers Aurora to an RGBA8 surface format under `xrInterop` on Android
 (there is no BGRA `AHardwareBuffer` format) and requests the two Dawn features
@@ -179,9 +228,10 @@ at 0.8, and 492 to 525 MHz at 1.3, the unfoveated windows running at the higher 
 
 So an eye's time on these tracks is mostly geometry and full-resolution tile stores, which a
 density map does not reduce (the stores stay full size for non-subsampled images). Foveation
-pays only when `render_scale` makes the eyes pixel-bound, as at 1.3 on Luigi Circuit; it
-defaults to `medium` anyway, so it is already on when the render scale is raised and can be
-changed without a restart.
+pays only when `render_scale` makes the eyes pixel-bound, as at 1.3 on Luigi Circuit. It
+defaulted to `medium` until 2026-10-22; the Quest's defaults are now its tester's settings
+(render scale 1.0 on the Quest 3, 0.8 on the Quest 1 and 2, foveation `off`, see OPENXR.md), and a session launched with it off needs a
+restart to turn it on.
 
 ### Quest 1 renderer compatibility
 
@@ -291,9 +341,10 @@ app also declares `com.oculus.software.body_tracking`.
   Since 2026-09-19 an immersive race also stops that native render after the
   last pass whose EFB copy the eye replays sample (`last_pass_feeding_replay`):
   the main scene and display copy of a 1280x720 image nobody sees were 4 to
-  6 ms of a 12 ms GPU frame on a Quest 3. A pending CPU readback of an EFB
-  copy or a frame capture still renders the whole image, and menus (the
-  virtual screen) keep it because their eyes are built from that snapshot.
+  6 ms of a 12 ms GPU frame on a Quest 3. A frame capture still renders the
+  whole image, and menus (the virtual screen) keep it because their eyes are
+  built from that snapshot. The PC takes the same cut whenever its desktop
+  window is not showing that image (Desktop view None or an eye).
 - **JNI only on the real thread stack.** Guest threads run on libco stacks
   inside the SDL thread, and SDL's Android event pump can reach Java (joystick
   polling, HIDAPI). ART binds JNI transitions to the thread's real stack, so
@@ -310,7 +361,8 @@ app also declares `com.oculus.software.body_tracking`.
   (created on first use) or pauses it as each presentation arrives, and submits
   it first, under the virtual screen's quad, or alone while there is no image
   yet (startup, a recenter). An immersive race never submits it and pauses the
-  cameras; a `flat_screen` race is a virtual screen, so it keeps the room, and
+  cameras; a `flat_screen` race is a virtual screen, so it keeps the room (as
+  does a race's intro under `flat_race_intro`, until the countdown), and
   so does an `immersive_window` race, whose projection layer is submitted over
   it with `XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT` (Aurora leaves
   each eye transparent outside the window; see OPENXR.md, "The immersive window").
@@ -332,12 +384,14 @@ a 2D Horizon OS panel modelled on the PC launcher, WheelWizard VR, and using its
 palette. **Home** has the Play button and reports a missing or incomplete `DATA`
 (the check is the runtime's own `IsDvdDataRoot`: `files/` and `sys/fst.bin`).
 **Settings** edits `Config.toml` in tabs: VR (race view: immersive, immersive window or flat
-screen, camera, rotation, driver hiding,
-seat, hand steering, tracked hands, lean back, render scale, VR interpolation,
-virtual screen size and distance),
+screen, race intro, render scale, performance level, foveation, VR interpolation, refresh rate,
+virtual screen size and distance, passthrough, and Reset VR settings, which removes
+`kVrPreferenceKeys` as the in-headset panel's reset does), Camera (lean back, default camera,
+Bullet Bill camera, rotation, driver hiding, seat, character body and hands only, hand steering,
+held items, tracked hands), as the in-headset panel splits them,
 Graphics (resolution, widescreen, bloom, shader stutter), Controls (controller
-mode, vibration, the Wii Remote mapping), Audio, and About (paths, OpenXR
-logging). The launch-time geometry (`hud_distance_meters`, `hud_width_meters`)
+mode, vibration, the Wii Remote mapping), Audio, Other (game data, builds, paths, OpenXR
+logging) and About. The launch-time geometry (`hud_distance_meters`, `hud_width_meters`)
 is only reachable here, not from the in-headset panel; `render_scale` is also the
 panel's live **VR → Render resolution** slider (OPENXR.md).
 
@@ -520,9 +574,11 @@ made the Quest port and Wheel Wizard, opens Settings on About, and links to Whee
 Wizard's Discord, this repository on GitHub and Wheel Wizard's Ko-fi.
 `SidebarStatusTest` covers the status and the path data.
 
-The launcher follows the runtime's rules exactly. `TomlConfig` edits one line
-the way `RuntimeConfigFile::WriteSetting` does, and every edit re-reads the file,
-so values the in-headset panel wrote are kept. Each row reads its key with the
+The launcher reads values by the runtime's rules. `TomlConfig` edits one line
+the way `RuntimeConfigFile::WriteSetting` did before upstream v0.2.34 made it
+re-emit the whole document through toml11 (keys, order and attached comments
+kept, layout possibly not), and every edit re-reads the file, so values the
+in-headset panel wrote are kept. Each row reads its key with the
 runtime's default and accepted range. `TomlConfigTest` (`gradlew
 :app:testBaseDebugUnitTest`) covers the editor.
 
@@ -589,6 +645,25 @@ partial wake lock. A multi-minute extraction then survives the panel being
 closed and the headset being taken off. `DiscChecksTest` covers the acceptance
 rules and their messages.
 
+### Voice chat
+
+Voice chat (`docs/voice-chat.md`) runs in the game process like on the PC; the Quest differences:
+
+- `RECORD_AUDIO` is a runtime permission. `QuestActivity` runs in VR where the system cannot show
+  its prompt, so `LauncherActivity` asks when Play starts a Retro Rewind game with
+  `[voicechat] enabled = true`, once per launcher session. Refused, the game still hears the room
+  (the audio engine falls back to playback only and the Voice tab says why).
+- miniaudio opens AAudio (OpenSL ES as fallback) on the voice worker thread, never a guest fiber.
+  Capture uses the voice-communication input preset (`platform_voice_processing`, on by default),
+  which turns on the headset's echo canceller and noise suppressor so the strap speakers do not
+  open the microphone; RNNoise is therefore off by default here. Playback uses the game usage, so
+  nothing is routed or ducked as a call.
+- mbed TLS cannot read Android's trust store: `cacert.pem` now travels in `runtime_resources`
+  (the guest's HTTPS gets it too).
+- Opus, RNNoise, miniaudio, libdatachannel, libjuice, usrsctp and mbed TLS are static libraries on
+  the kit probes' link lines, so the game kit carries them with no extra rule; adding them changed
+  the kit fingerprint, and both games are rebuilt.
+
 ### No game code in the APK: the game kit
 
 Like the PC installer, which compiles the translated game on the player's machine, the base
@@ -602,9 +677,11 @@ the only place Android lets an app load native code it did not install.
 The kit is exported from CMake's own build graph, so its flags cannot drift from a normal build:
 
 - `runtime/cmake/PublicProducts.cmake` defines `mkw_quest_kit_probe` on Android: WiiCompiled
-  `WITHOUT_GAME` (no base shards, and the runtime objects `$<FILTER>`ed of the two
-  disc-generated sources, which skip the unity build on Android for that reason), linked with the
-  game's symbols unresolved. The app builds this probe instead of the product.
+  `WITHOUT_GAME` (no base shards, no registration objects, and the `mkw_game_data` objects
+  `$<FILTER>`ed of the disc-generated sources: `data_sections_init` with its blob assembly and
+  `guest_symbol_table`; the game-independent `mkw_runtime_common` objects and the per-build glue in
+  `runtime/game/` stay), linked with the game's symbols unresolved. The app builds this probe
+  instead of the product.
 - `android/QuestGameKit.psm1` (`Export-QuestGameKit`, run by the `export*QuestGameKit`
   Gradle tasks) turns the probe's ninja link edge into `kit.json`'s ordered link inputs. It adds
   `{game:runtime}`, `{game:product}` and `{game:translated}` markers where WiiCompiled had those
@@ -656,6 +733,24 @@ Home's main button becomes **Download Retro Rewind** whenever that game is selec
 missing, and Settings → About shows the installed version with an Update button. Building the mod on
 the headset needs the mod's `Code.pul`, which is part of the pack, so the same rule covers it.
 
+A pack update needs no new app: the runtime and the kit do not depend on the pack. But Retro
+Rewind's code is translated from the pack's `Code.pul`, so an update that changes it needs the game
+built again. `RetroRewindUpdates` keeps track of both:
+
+- Each time the launcher comes to the front with the pack installed, it reads
+  `RetroRewindVersion.txt` in the background, at most every 4 hours (30 minutes after a failed
+  read). A newer version is offered in a dialog once per published version. Until it is installed,
+  Home shows an info banner with an **Update Retro Rewind** second button, and Settings → About
+  shows `Version x (y available)`.
+- `game.json` records `modCodePulSha256`, the Code.pul the game was translated from. The headset
+  build writes it. On a PC, `translate-mod` writes `mod_source.json` next to its output, which
+  `Build-QuestGame.ps1` reads through `Get-QuestModCodePulSha256`. When it differs from the
+  installed pack's Code.pul, `GameLibrary` reports **PackChanged**. Home then leads with **Build on
+  this Quest**, adds **Play anyway** (the old game still loads, but may not match the new pack and
+  online play may refuse it) and shows a warning banner. A dialog offers the build once per
+  Code.pul. Right after an update, a game whose `game.json` predates the key gets the same offer,
+  because it cannot be checked.
+
 Online play (Retro Rewind WFC) needs the Retro-WFC payload translated into the mod, as on a PC:
 `translate-mod --retro-wfc-payload`, with the payload Setup downloads and verifies from
 `https://rwfc.net/api/wfc/payload?g=RMCPD00`. Without it the mod downloads `WWFC/Payload` while
@@ -672,7 +767,8 @@ one, rebuild the game.
 A `.wcgame` is a zip holding `game.json`, `libmain.so` and optionally `DATA/…` (the extracted
 disc) and `MOD/…` (the RetroRewind6 pack), both written without compression. `game.json` records
 the profile, game ID, `main.dol` and `StaticR.rel` pins, the kit fingerprint, the library's
-SHA-256, whether the package carries game files and mod content, and who built it.
+SHA-256, whether the package carries game files and mod content, who built it and, for Retro
+Rewind, `modCodePulSha256`.
 `android/Build-QuestGame.ps1 -Product base|retro_rewind` builds one on a PC from the translator's
 output and the kit the last APK build exported; `-Data` includes the game files and `-Mod
 <RetroRewind6>` the pack. `-Install` pushes it into the app's `Import` folder. The launcher
@@ -867,6 +963,15 @@ Kotlin-only change the kit fingerprint stays the same and the installed game kee
 directly) writes a first `Config.toml` with `[vr] enabled = true` and
 `paths.dvd_root` set. Logs: `adb logcat -s SDL WiiCompiledQuest WiiCompiledLauncher`
 plus the `Logs/<product>_<stamp>_pid<pid>/console.log` folder the runtime writes.
+An abort leaves `crash_sigabrt.txt` there with the guest state and the
+aborting thread's native stack. System libraries' frames are named; the
+game library's carry `module+0x` offsets, which the PC copy of that build's
+`libmain.so` names (it is the file the headset runs, symbol table included):
+
+```bash
+.scratch/vr-build-workspace/Toolkit/llvm-mingw/bin/llvm-symbolizer.exe \
+  --obj=android/app/build/questGame/modernQuestDebug/base/libmain.so 0x139A34C
+```
 
 A CMake-only cross-compile of the native runtime (no game) is the quick
 compile check and needs no Gradle:
@@ -963,7 +1068,9 @@ ahead:
   wrong under both, until indexed arrays got the same element padding. That
   combined padding is the shipped fix. It costs one copy per vertex and per
   array element. Peak uploads at a 12-racer race start were about 570 KB of
-  the 3 MB vertex buffer and 710 KB of the 8 MB storage buffer.
+  the then 3 MB vertex buffer and 710 KB of the 8 MB storage buffer (the
+  vertex staging has since grown to 8 MB for the de-indexed records, see
+  the geometry cache below).
 - KartPad's Android reports of corrupted drivers on Adreno 750 match this
   symptom. That is plausible but not tested.
 
@@ -977,7 +1084,7 @@ the app:
 | `debug.wiicompiled.validation 1` | Keeps WebGPU validation and robustness on in release builds |
 | `debug.wiicompiled.fdm 0` | Launches without fragment density maps at all, whatever `foveation` says, which also drops their flag from every pipeline; `1` asks for them even with `foveation = "off"` |
 | `debug.wiicompiled.inject <n>:<button>` | Presses `a`, `b`, `x`, `y`, `start`, `up`, `down`, `left` or `right` for 12 XR frames each time `<n>` changes. As a Wii Remote, `x`/`y`/`start` are 1/2/+, the directions push the Nunchuk stick, and `home`, `c` and `z` also exist. `panel` presses the settings panel's button (left Y, or both thumbsticks as a gamepad), opening or closing it (see `OPENXR.md`). `flick` plays the bare hands' flick, one 150 ms shake of the remote (a trick off a ramp, a wheelie on a bike), with the controllers or none. `throw_forward` and `throw_backward` play a throw of the held item: the stick pushed that way while the item button is pressed and released (see "Throwing the held item" in `OPENXR.md`) |
-| `debug.wiicompiled.fpslog 1` | Logs the game's rendered frame rate every 5 s, with per-frame averages of the producer's waits for the frame worker's DONE and SEALED phases and of the worker's seal, permit wait, prepare and encode stretches, and of the draw calls the recorded frame holds and the primitives that merged into them (an overlay that stops draws merging shows up there first). A third line reports the GX thread's command ring (records, waits, busy share). A second line gives the GPU time per frame from timestamp queries on every pass (`mono` native render, `eyeL`/`eyeR` replays, `screen`, `panel`, `efbcopy`, `palette`, `peek`, plus `passes-span` from the first pass begin to the last pass end and `between-passes` for copies and idle gaps). The compositor's `VrApi` log line gives headset FPS, `GPU%`, `CPU%`, clock levels and app GPU time (`App=`) |
+| `debug.wiicompiled.fpslog 1` | Logs the game's rendered frame rate every 5 s, with per-frame averages of the producer's waits for the frame worker's DONE and SEALED phases and of the worker's seal, permit wait, prepare and encode stretches, and of the draw calls the recorded frame holds and the primitives that merged into them (an overlay that stops draws merging shows up there first). A following line counts, per frame, why the other draws did not join the draw before them: a GX state change, a particle quad, a 2D draw while stereo records, the first draw of a pass, lines or points, a previous vertex-motion or instanced draw, or the wheel's animated arrays (a race start at Luigi Circuit: about 320 by state, 20 2D, 3 first). A third line reports the GX thread's command ring (records, waits, busy share). With the geometry cache on, a fourth counts, per frame, the display lists drawn from it (how many through native vertex input, how many after a re-digest), those resolved into it, those left in place and why (unsupported, untracked, no room, rewritten by the game), and the entries and MiB resident. A fifth gives the frames' staging high water (vertex and index KiB of their regions), the frames on which de-indexing stopped early for want of room, and the draws skipped. A second line gives the GPU time per frame from timestamp queries on every pass (`mono` native render, `eyeL`/`eyeR` replays, or `eyes` for the one multiview pass, `screen`, `panel`, `efbcopy`, `palette`, `peek`, plus `passes-span` from the first pass begin to the last pass end and `between-passes` for copies and idle gaps), then the window's longest frame with its own breakdown, which a single slow frame does not reach in the averages. With VR interpolation the headset images drawn between game frames are timed as well, so the averages are then per submission, game frames and headset images together. The compositor's `VrApi` log line gives headset FPS, `GPU%`, `CPU%`, clock levels and app GPU time (`App=`) |
 
 A `Config.toml` written with `adb push` (or `sed -i` in `adb shell`) belongs
 to the shell user afterwards, and the app then fails every save with EACCES
@@ -1146,6 +1253,132 @@ microseconds before blocking, with a sequentially consistent sleep handshake,
 and the 22 drains cost 2.6 ms per frame in total; that screen runs at 60 with
 the thread on.
 
+Three renderer changes measured on 2026-10-07 came from comparing this port
+with the Metroid Prime port (`MetroidPrimePortVR`, the same Aurora lineage,
+whose Quest 3 campaign is in its `docs/CHOZO_PERFORMANCE.md`). Method: the
+base game's first Grand Prix race at Luigi Circuit, player idle while the
+CPUs race (so the draw count cycles between about 280 and 450 a frame as the
+pack passes; eye times are compared at a matched draw count through a line
+fit per state), `render_scale` 0.8, foveation medium, `fpslog` on, each
+change alternated on and off in 11 s windows for 6 to 10 rounds inside one
+session, the GPU at 492 MHz throughout, the game at 60 FPS throughout, and
+`VrApi App=` from the game's process.
+
+| Change | Both eyes, matched draws | App GPU per frame |
+| --- | --- | --- |
+| Constant position-matrix index baked into compacted-layout shaders instead of a uniform load and a dynamic index (`gx/shader.cpp`; Prime `cd00553e`) | 7.59 -> 6.39 ms at 356 draws (-16%) | 10.06 -> 8.82 ms |
+| The eye's last render pass discards depth and stencil instead of storing them (`gfx/common.cpp` `render_eye_planned`) | 7.04 -> 6.51 ms at 328 draws (-7.5%, 10 rounds) | 9.51 -> 9.08 ms |
+| Eyes drawn into the AHardwareBuffers with a full-screen triangle instead of `CopyTextureToTexture` (`webgpu/vulkan_interop.cpp`) | 6.89 -> 6.47 ms at 337 draws, then 6.72 -> 6.51 at 333 (10 rounds) | 9.41 -> 8.76, then 9.14 -> 8.91 ms |
+| Indexed vertex attributes resolved on the CPU into flat, aligned records as the FIFO is decoded, so the vertex shader reads one record instead of an index and a dependent array fetch (`gx/command_processor.cpp` `deindex_plan`; Prime `229bc15f`) | 6.72 -> 6.16 ms at 338 draws (-8%) | 9.14 -> 8.73 ms |
+| Display lists that only draw kept resolved on the GPU across frames, a hit staging only its indices (`gx/geometry_cache.cpp`, `gfx/geometry_buffer.cpp`; Prime `1885428c`) | 6.06 -> 6.03 ms at 332 draws | 8.70 -> 8.54 ms |
+| The cached lists drawn through the GPU's vertex-input stage instead of decoded in the vertex shader (`gx/native_vertex.hpp`, `gx/shader.cpp`; Prime `3aa490a4`) | 6.13 -> 4.61 ms at 333 draws (-25%) | 8.88 -> 7.16 ms |
+| Both eyes drawn in one Vulkan multiview render pass over two-layer eye targets, each draw recorded and bound once with its pair of eye uniforms indexed by the view (`gfx/stereo_multiview.hpp`, `patches/dawn`; after Prime `cddf7d16`), measured with direct presentation on | 4.29 -> 3.88 ms at 343 draws (-10%) | 4.68 -> 4.41 ms; the frame worker's encode 3.33 -> 2.50 ms |
+
+The first three together take the race from about 10.1 to 8.8 ms of App GPU
+time at the same clock, with the image unchanged (compositor screenshots with
+the blit on and off are identical in content). The last three are Prime's
+largest finding, native vertex input over a resident de-indexed geometry
+cache (App GPU 9.6 -> 5.1 ms on its scene), measured here in a second
+session the same way. All three against the shipping path: both eyes
+6.69 -> 4.57 ms at 338 draws (-32%), App GPU 9.52 -> 7.21 ms (-24%), the
+image identical. A race frame at Luigi Circuit calls about 370 display lists
+that only draw (the course's and the karts' shapes, about 300 distinct). On
+the old path every vertex reached the GPU as one index per attribute, and
+the vertex shader fetched the array element through it and decoded the
+bytes. Now (`[video] deindex_vertices`, `geometry_cache_mb`,
+`native_vertex_input`, all on by default on the Quest and opt-in on the PC;
+the settings page's Resident geometry toggle turns the three off together)
+such a list is resolved once into flat, 4-byte-aligned records in a 32 MiB
+storage and vertex buffer (`gx/geometry_cache.cpp`,
+`gfx/geometry_buffer.cpp`), keyed by its address, size and the layout of
+its records (vertex format, arrays and offsets), valid while the guest-RAM
+write tracking says neither the list nor the arrays it indexes were written;
+a list whose granule moved is re-digested before its entry is dropped. A hit
+stages only 32-bit indices, and because every block sits at a multiple of
+its stride the surfaces of one material still merge into one draw. The
+records are converted once to the GPU's byte order and drawn through real
+vertex attributes (`gx/native_vertex.hpp`), a pipeline variant whose bit
+came out of the recipe's padding so the stored recipes keep their bytes; the
+first race after an install compiles the new variants at first use and the
+player's pipeline cache keeps them. Lists the game rewrites every frame
+(four a frame here) are left to the plain path after their second change.
+Everything is read where the GX thread executes the call, as the hazard rule
+wants, and the entries go at the race exit. Luigi Circuit holds 2.7 MiB of
+records; a full buffer leaves the lists beyond it on the plain path and logs
+once.
+
+The frame's staging regions are mapped buffers that cannot grow, and a push
+past the end of one aborted the process without a line of log: that is what
+a Retro Rewind race start did once the cache existed, because a frame's
+de-indexed records are four to eight times its FIFO bytes and the first
+frame of a race, with the cache cold, resolves every list in place. The
+vertex staging grew from 3 to 8 MB and the index staging from 2 to 4 MB (a
+cached list's 32-bit indices take twice the plain path's), and the FIFO
+processor now keeps to them: past three quarters of the vertex staging the
+frame's remaining draws keep their indexed FIFO records and the arrays'
+storage path (de-indexing is latched again at the next frame), a cached list
+whose indices do not fit is drawn in place, and a draw not even its FIFO
+bytes or indices fit is skipped and reported, never merged into. With
+`fpslog` on, a line reports the frames' staging high water, the frames on
+which de-indexing stopped early and the draws skipped.
+
+Last, Vulkan multiview (`[vr] multiview`, on by default on the Quest, the
+settings page's "Both eyes in one pass"): the eye targets become the two
+layers of one colour and one depth texture, the planned eye replay runs once
+with view mask 0b11, and every GX draw, clear, cockpit and window-mask draw is
+recorded and bound once for both views. The GX shaders' multiview variant (a
+`ShaderConfig` bit taken from the padding, so the stored recipes keep their
+bytes) declares `@builtin(view_index)` and binds the draw's two eye uniforms,
+which the per-eye replay already stages back to back, as one range indexed by
+the view: the per-eye mathematics is untouched and the images are identical.
+That pair is the only way the multiview shader reads a uniform, so a draw the
+eyes keep on its recorded transforms (a native EFB effect such as the
+dynamic shadows' tint quad, 2D content the virtual screen does not claim,
+another player's draw) gets two copies of the uniform it recorded with;
+before it did, the right view read the bytes after that uniform and the
+dynamic shadows were missing from the right eye.
+The cockpit and the window mask hand both eyes' vertices in as two vertex
+buffer slots, the held item both eyes' frames in one uniform. The feature
+needs the Dawn built with Aurora's patches, which gained Tint's
+`chromium_experimental_multiview` extension, the `DawnMultiview` feature and
+view masks on dynamic rendering (`aurora-main/patches/dawn/apply.py`, after
+Prime's), plus layered density maps (`dawn_fdm_abi.h` version 2) so foveation
+covers both layers; a stock Dawn keeps the per-eye passes. Measured as above,
+switched live in 11 s windows for 6 rounds: both eyes 4.29 -> 3.88 ms at 343
+draws, App GPU 4.68 -> 4.41 ms, and the frame worker's encode fell from 3.33
+to 2.50 ms a frame, the eyes being encoded once. With `fpslog` on, the GPU
+line then reports `eyes=` for the single pass in place of `eyeL`/`eyeR`. Over
+the day, the Luigi Circuit race went from about 10.1 to 4.4 ms of App GPU
+time at the same clock.
+
+Frame pacing without interpolation: at 72 Hz the compositor shows one 60 Hz
+game frame in five for two refreshes, and in a player's race trace the
+repeats landed 5 or 7 refreshes apart instead of 6 in 10-25% of cases, which
+reads as a stutter. `[vr] refresh_rate = 120` (the settings page's "Display
+refresh rate") shows 95.9-97.8% of frames for two refreshes; the rest, shown
+for one or three, come in bursts while the game's and the display's
+independent clocks drift past the compositor's deadline. 120 Hz cost no app
+GPU time or CPU and about 4 points of GPU load. Locking the game's VI
+timeline to the display took that to 99.8-100%, but it was dropped once
+interpolation (below) became affordable.
+
+Showing a frame twice still doubles what moves across the view when the
+kart turns: the compositor re-warps the repeat for the head, not for the
+game's camera. Only a new image per refresh removes that, which is what VR
+frame interpolation renders. Its first Quest measurement (Retro Rewind
+race, player idle, one launch per setting) found the native mono render
+drawn in full, about 2 ms a game frame for an image nobody sees: with
+interpolation most frames are sealed without a stereo packet and their eyes
+come from the retained replay, which the cut after the last pass feeding
+the replay did not cover. Covering it took interpolation at 72 Hz from 55%
+to 48% GPU busy (App GPU 6.60 -> 5.74 ms a displayed frame, missed frames
+1.0 -> 0 a second, the frame worker 38 -> 32% of a core, its encode
+2.25 -> 1.07 ms), and at 120 Hz from 83% to 80% (4.3 -> 1.1 missed frames a
+second, the game's lowest 5 s window 53.9 -> 57.0 FPS). Interpolation off
+at 120 Hz runs at 45%. At 120 Hz every displayed frame is a full eye replay
+and the runtime keeps the GPU at level 3 (492 MHz), so 72 Hz is the
+comfortable interpolation rate on this headset.
+
 Verified on device since: the menus on the virtual screen, controller input
 (the user has driven races), and an immersive Grand Prix start with all 12
 racers rendering correctly. Not yet verified: stereo comfort and scale,
@@ -1167,11 +1400,12 @@ or `EndAccess` errors); a black mirror too points at Aurora itself.
 - **Performance.** The desktop product targets x86-64-v3; nothing has been
   profiled on the XR2. The first run compiles every bundled pipeline recipe
   (about half a minute); later runs load Dawn's pipeline cache from `Cache/`
-  next to `DATA`. `render_scale` defaults to 0.8 here (1.0 on
-  PC); lower it further if the compositor reports missed frames. It can be
+  next to `DATA`. `render_scale` defaults to 0.8 here and on the Quest 2
+  (1.0 on the Quest 3 and PC), and VR frame interpolation to Off; lower the scale
+  further if the compositor reports missed frames. It can be
   changed during a race from the headset panel (VR → Render resolution).
   Foveated rendering (above) is off by default: at `render_scale` 0.8 it saves
-  nothing measurable, above that 8 to 22% of the eyes' GPU time.
+  nothing measurable, at 1.3 8 to 22% of the eyes' GPU time.
 - **Lifecycle.** Backgrounding (the Quest menu, guardian) pauses the session
   through the ordinary `STOPPING`/`READY` events; SDL's Android surface loss is
   handled by Aurora's existing Android paths. Neither has been exercised.

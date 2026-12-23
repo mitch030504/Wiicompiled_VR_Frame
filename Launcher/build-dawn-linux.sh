@@ -126,14 +126,16 @@ fi
     fail "Dawn source archive does not match the pinned SHA-256; delete $archive and try again"
 
 # The patches are applied to pristine sources: src/ is extracted again whenever the patches changed,
-# while third_party/, which DAWN_FETCH_DEPENDENCIES fills, is kept.
+# while third_party/, which DAWN_FETCH_DEPENDENCIES fills, is kept. Without a marker the first
+# extraction may have been cut off anywhere, so it starts over.
 source="$work_dir/dawn-$revision"
 patch_marker="$source/aurora-patches.sha256"
 if [[ ! -f "$patch_marker" || "$(cat "$patch_marker")" != "$patch_hash" ]]; then
-    if [[ -d "$source" ]]; then
+    if [[ -f "$patch_marker" ]]; then
         rm -rf "$source/src"
         tar -xzf "$archive" -C "$work_dir" "dawn-$revision/src"
     else
+        rm -rf "$source"
         tar -xzf "$archive" -C "$work_dir"
     fi
     "$python_bin" "$patch_dir/apply.py" "$source"
@@ -163,7 +165,7 @@ cat > "$manifest" <<EOF
   "SourceSha256": "$archive_hash",
   "PatchSha256": "$patch_hash",
   "AuroraVulkanAbi": 1,
-  "AuroraFdmAbi": 1,
+  "AuroraFdmAbi": 2,
   "Platform": "linux-$(uname -m)",
   "Compiler": "$compiler_id",
   "Flags": "${flags[*]}",

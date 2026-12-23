@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cmath>
+#include <cstdint>
 
 // Eye-tracked foveation ([vr] eye_tracked_foveation): where the player looks, as each eye's image
 // measures it. Kept free of OpenXR types so it can be checked headlessly (tests/vr_eye_gaze_tests.cpp).
@@ -56,5 +58,26 @@ inline Tangents InEye(Quaternion gaze, Quaternion eye) noexcept {
     }
     return {seen[0] / -seen[2], seen[1] / -seen[2], true};
 }
+
+// Runtimes report no tracked gaze through a blink. Foveation keeps both eyes' last points meanwhile
+// rather than jumping to straight ahead and back; a gaze lost for longer than a blink is given up.
+class BlinkHold {
+public:
+    static constexpr int64_t kHoldNanos = 500'000'000;
+
+    std::array<Tangents, 2> Update(const std::array<Tangents, 2>& seen, int64_t now) noexcept {
+        if (seen[0].valid && seen[1].valid) {
+            last_ = seen;
+            last_time_ = now;
+        } else if (now - last_time_ > kHoldNanos || now < last_time_) {
+            last_ = {};
+        }
+        return last_;
+    }
+
+private:
+    std::array<Tangents, 2> last_{};
+    int64_t last_time_ = 0;
+};
 
 } // namespace mkw::vr::eye_gaze

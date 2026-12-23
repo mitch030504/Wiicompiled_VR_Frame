@@ -90,6 +90,51 @@ TEST_F(GXFifoTest, UniformRetainsViewportWindowForVrReplay) {
   EXPECT_EQ(ranges.replayLayout.projectionOffset, 80u);
 }
 
+// NW4R's projection mapping (Rainbow Road's road, Coconut Mall's glass) casts a texture from the camera: a 3x4
+// texgen from the position through GX_PNMTX0, the camera projection in its post matrix. An eye that folded its
+// view into that matrix cast the texture from the headset, so it stayed still in view as the head turned.
+TEST_F(GXFifoTest, ProjectionTexgenMatrixKeepsTheRecordedCamera) {
+  // The matrix-index register holds a raw row, so a texgen can name a position matrix as g3d does.
+  const auto layout_for = [](u32 texgenMatrix, bool indexedPositions) {
+    aurora::gx::ShaderConfig shader{};
+    shader.numTexGens = 1;
+    shader.dualTexEnabled = true;
+    shader.tcgs[0] = {.type = GX_TG_MTX3x4, .src = GX_TG_POS, .mtx = static_cast<GXTexMtx>(texgenMatrix), .postMtx = GX_PTTEXMTX1};
+    shader.tevStageCount = 1;
+    shader.tevStages[0].texCoordId = GX_TEXCOORD0;
+    shader.tevStages[0].texMapId = GX_TEXMAP0;
+    shader.tevStages[0].colorPass.d = GX_CC_TEXC;
+    shader.tevStages[0].alphaPass.d = GX_CA_TEXA;
+    if (indexedPositions) {
+      shader.attrs[GX_VA_PNMTXIDX].attrType = GX_DIRECT;
+    }
+    const auto info = aurora::gx::build_shader_info(shader);
+    aurora::gfx::testing::reset_uniform_allocations();
+    return aurora::gx::build_uniform(info, 0, aurora::gx::BindGroupRanges{},
+                                     aurora::gx::FrameInterpolationDrawIdentity{}, true)
+        .replayLayout;
+  };
+
+  // The vertex position reads the current matrix, staged first; the texgen reads its own copy of GX_PNMTX0. Both
+  // are position matrices to interpolation, and only the texgen's copy stays off the eye's view.
+  const auto projected = layout_for(GX_PNMTX0, false);
+  ASSERT_EQ(projected.positionMatrixCount, 2u);
+  EXPECT_EQ(projected.positionMatrixMask, 0b11u);
+  EXPECT_EQ(projected.texgenMatrixMask, 0b10u);
+
+  // Env-camera mapping reads a texture matrix, which the eyes never transform anyway.
+  const auto environment = layout_for(GX_TEXMTX0, false);
+  ASSERT_EQ(environment.positionMatrixCount, 2u);
+  EXPECT_EQ(environment.positionMatrixMask, 0b01u);
+  EXPECT_EQ(environment.texgenMatrixMask, 0u);
+
+  // With per-vertex matrix indices the position and the texgen read the same staged GX_PNMTX0, which has to stay
+  // on the eye's view or the vertices would lose head tracking.
+  const auto skinned = layout_for(GX_PNMTX0, true);
+  EXPECT_NE(skinned.positionMatrixMask & 1u, 0u);
+  EXPECT_EQ(skinned.texgenMatrixMask, 0u);
+}
+
 TEST(GXLighting, SpotCoefficientsAndPositionGetterMatchRevolutionSdk) {
   GXLightObj light{};
   GXInitLightSpot(&light, 60.0f, GX_SP_SHARP);
@@ -1141,12 +1186,17 @@ TEST(FrameInterpolationContract, IndexedPaletteHistoryKeepsAbsoluteVertexSlots) 
   std::array<uint8_t, uniformSize> changedSource{};
   aurora::gx::begin_frame_interpolation();
   const auto changedRanges = recordFrame(changedTopology, 91.0f, 9.0f, changedSource);
+  // Staging may reserve a copy for sibling matching; the correctness contract
+  // is that an unmatched topology receives the current pose unchanged.
+  const auto expectedCurrent = changedSource;
   aurora::gx::finalize_frame_interpolation();
-  // Palette borrowing may reserve a range before matching is resolved. The
-  // safety contract is that a changed topology never reuses the old transforms.
+  EXPECT_EQ(changedSource, expectedCurrent);
   if (changedRanges[0].size != 0) {
-    const auto& unchanged = aurora::gfx::testing::uniform_allocation(changedRanges[0].offset);
-    EXPECT_EQ(std::memcmp(unchanged.data(), changedSource.data(), uniformSize), 0);
+    // No replacement range also correctly selects the original current uniform.
+    ASSERT_EQ(changedRanges[0].size, uniformSize);
+    const auto& duplicated = aurora::gfx::testing::uniform_allocation(changedRanges[0].offset);
+    ASSERT_EQ(duplicated.size(), expectedCurrent.size());
+    EXPECT_EQ(std::memcmp(duplicated.data(), expectedCurrent.data(), expectedCurrent.size()), 0);
   }
 
   aurora::gx::set_frame_interpolation_fps(0);
@@ -1353,9 +1403,8 @@ TEST(TevRegisterLivenessContract, PacksOneUniformWhenBothHalvesNeedInitialValue)
   ASSERT_NE(found, bytes.end());
   const size_t offset = static_cast<size_t>(found - bytes.begin());
   ASSERT_LE(offset + 2 * sizeof(aurora::Vec4<float>), bytes.size());
-  EXPECT_EQ(std::memcmp(bytes.data() + offset + sizeof(aurora::Vec4<float>), &expectedKColor,
-                        sizeof(aurora::Vec4<float>)),
-            0);
+  EXPECT_EQ(std::memcmp(bytes.data() + offset + sizeof(aurora::Vec4<float>),
+                        &expectedKColor, sizeof(aurora::Vec4<float>)), 0);
   aurora::gfx::testing::reset_uniform_allocations();
 }
 
@@ -1412,6 +1461,7 @@ TEST_F(GXFifoTest, BlendMode_Logic) {
   EXPECT_EQ(g_gxState.blendMode, GX_BM_LOGIC);
   EXPECT_EQ(g_gxState.blendOp, GX_LO_XOR);
 }
+
 
 TEST_F(GXFifoTest, GenMode_FirstZeroWriteDecodesAndRepeatDeduplicates) {
   reset_gx_state();
@@ -2940,7 +2990,8 @@ TEST_F(GXFifoTest, DrawTopologyTemplatesPreserveExactGxIndexOrder) {
   g_gxState.stateDirty = true;
   EXPECT_EQ(decodeAndReadIndices(GX_TRIANGLEFAN, 5), (std::vector<u16>{0, 1, 2, 0, 2, 3, 0, 3, 4}));
   g_gxState.stateDirty = true;
-  EXPECT_EQ(decodeAndReadIndices(GX_TRIANGLEFAN, 2), (std::vector<u16>{}));
+  EXPECT_EQ(decodeAndReadIndices(GX_TRIANGLEFAN, 2),
+            (std::vector<u16>{}));
   g_gxState.stateDirty = true;
   EXPECT_EQ(decodeAndReadIndices(GX_TRIANGLESTRIP, 6), (std::vector<u16>{0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5}));
   g_gxState.stateDirty = true;
@@ -2962,6 +3013,190 @@ TEST_F(GXFifoTest, MergedDrawOffsetsCachedTopologyWithoutJoiningPrimitives) {
 
   EXPECT_EQ(aurora::gfx::g_mergedDrawCallCount, 1u);
   EXPECT_EQ(aurora::gfx::testing::last_pushed_indices(), (std::vector<u16>{3, 4, 5}));
+}
+
+// The fpslog's merge-break counts name why a draw started a new draw command, and count nothing
+// while the diagnostics are off.
+TEST_F(GXFifoTest, MergeBreakCountsNameWhyDrawsDoNotJoin) {
+  struct Reset {
+    ~Reset() { aurora::gfx::g_countMergeBreaks.store(false); }
+  } reset;
+  g_gxState.lastVtxFmt = GX_VTXFMT0;
+  g_gxState.lastVtxSize = 1;
+  g_gxState.stateDirty = true;
+  aurora::gfx::testing::use_draw_command_tracking(true);
+  aurora::gfx::g_countMergeBreaks.store(true);
+
+  // The first draw of a frame: dirty state and no draw to join. The second joins it.
+  std::vector<u8> fifo;
+  append_test_draw(fifo, GX_TRIANGLES, 3);
+  append_test_draw(fifo, GX_TRIANGLES, 3);
+  decode_fifo(fifo);
+  EXPECT_EQ(aurora::gfx::g_mergedDrawCallCount, 1u);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.stateDirty, 1u);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.noPreviousDraw, 1u);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.particleMotion, 0u);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.linesOrPoints, 0u);
+
+  // A state change before a draw, with a draw to join: only the state counts.
+  g_gxState.stateDirty = true;
+  std::vector<u8> dirty;
+  append_test_draw(dirty, GX_TRIANGLES, 3);
+  decode_fifo(dirty);
+  EXPECT_EQ(aurora::gfx::g_mergedDrawCallCount, 1u);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.stateDirty, 2u);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.noPreviousDraw, 1u);
+
+  // Off: the same break goes uncounted.
+  aurora::gfx::g_countMergeBreaks.store(false);
+  g_gxState.stateDirty = true;
+  decode_fifo(dirty);
+  EXPECT_EQ(aurora::gfx::g_mergeBreaks.stateDirty, 2u);
+}
+
+// With GXState::deindexVertices, a draw whose format indexes an array reaches the vertex staging as flat records in
+// the aligned layout populate_pipeline_config describes (gx.hpp deindexed_layout): the array elements inline, every
+// attribute after a one-byte matrix index on a 4-byte boundary, the stride a multiple of 4.
+TEST_F(GXFifoTest, DeindexedDrawResolvesIndexedAttributesIntoAlignedRecords) {
+  struct Reset {
+    ~Reset() {
+      g_gxState.deindexVertices = false;
+      for (auto& desc : g_gxState.vtxDesc) {
+        desc = GX_NONE;
+      }
+      g_gxState.arrays[GX_VA_POS] = {};
+      aurora::gfx::testing::use_real_vertex_format_helpers(false);
+    }
+  } reset;
+  aurora::gfx::testing::use_real_vertex_format_helpers(true);
+  aurora::gfx::testing::use_draw_command_tracking(true);
+  g_gxState.deindexVertices = true;
+  for (auto& desc : g_gxState.vtxDesc) {
+    desc = GX_NONE;
+  }
+  // One-byte position index into S16 xyz elements, then a direct U8 st texture coordinate.
+  g_gxState.vtxDesc[GX_VA_POS] = GX_INDEX8;
+  g_gxState.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+  g_gxState.vtxFmts[GX_VTXFMT0].attrs[GX_VA_POS] = {GX_POS_XYZ, GX_S16, 0};
+  g_gxState.vtxFmts[GX_VTXFMT0].attrs[GX_VA_TEX0] = {GX_TEX_ST, GX_U8, 0};
+  static const std::array<u8, 18> positions{
+      0x00, 0x01, 0x00, 0x02, 0x00, 0x03, // element 0
+      0x10, 0x11, 0x10, 0x12, 0x10, 0x13, // element 1
+      0x20, 0x21, 0x20, 0x22, 0x20, 0x23, // element 2
+  };
+  g_gxState.arrays[GX_VA_POS].data = positions.data();
+  g_gxState.arrays[GX_VA_POS].size = positions.size();
+  g_gxState.arrays[GX_VA_POS].stride = 6;
+  g_gxState.arrays[GX_VA_POS].le = false;
+  g_gxState.lastVtxFmt = GX_MAX_VTXFMT;
+  g_gxState.stateDirty = true;
+  g_gxState.pipelineStateGeneration = aurora::gx::next_gx_state_epoch();
+
+  // A triangle whose records are [index, s, t]: elements 2, 0 and 1, and an index past the array.
+  std::vector<u8> fifo{static_cast<u8>(GX_TRIANGLES) | static_cast<u8>(GX_VTXFMT0), 0, 4,
+                       2, 0xAA, 0xBB,  // vertex 0
+                       0, 0xCC, 0xDD,  // vertex 1
+                       1, 0xEE, 0xFF,  // vertex 2
+                       7, 0x01, 0x02}; // vertex 3: index 7 does not exist, reads as zeros
+  decode_fifo(fifo);
+
+  // Record: position at 0 (6 bytes), texture coordinate at 8, stride 12.
+  const std::vector<u8> expected{
+      0x20, 0x21, 0x20, 0x22, 0x20, 0x23, 0, 0, 0xAA, 0xBB, 0, 0, //
+      0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0, 0, 0xCC, 0xDD, 0, 0, //
+      0x10, 0x11, 0x10, 0x12, 0x10, 0x13, 0, 0, 0xEE, 0xFF, 0, 0, //
+      0,    0,    0,    0,    0,    0,    0, 0, 0x01, 0x02, 0, 0, //
+  };
+  EXPECT_EQ(aurora::gfx::testing::last_pushed_vertices(), expected);
+  EXPECT_EQ(aurora::gfx::g_mergedDrawCallCount, 0u);
+}
+
+// The frame's vertex staging cannot grow, and de-indexed records are several times their FIFO bytes: once
+// they would take it past three quarters, the frame's remaining draws keep their FIFO records (the indexed
+// storage path) instead of aborting in the staging; a draw not even those fit is skipped, and the next draw
+// must not merge into the one before it.
+class GXFifoStagingTest : public GXFifoTest {
+protected:
+  void SetUp() override {
+    GXFifoTest::SetUp();
+    aurora::gfx::testing::use_real_vertex_format_helpers(true);
+    aurora::gfx::testing::use_draw_command_tracking(true);
+    aurora::gfx::g_stagingStats.deindexStops.store(0);
+    aurora::gfx::g_stagingStats.skippedDraws.store(0);
+    g_gxState.deindexVertices = true;
+    for (auto& desc : g_gxState.vtxDesc) {
+      desc = GX_NONE;
+    }
+    g_gxState.vtxDesc[GX_VA_POS] = GX_INDEX8;
+    g_gxState.vtxDesc[GX_VA_TEX0] = GX_DIRECT;
+    g_gxState.vtxFmts[GX_VTXFMT0].attrs[GX_VA_POS] = {GX_POS_XYZ, GX_S16, 0};
+    g_gxState.vtxFmts[GX_VTXFMT0].attrs[GX_VA_TEX0] = {GX_TEX_ST, GX_U8, 0};
+    g_gxState.arrays[GX_VA_POS].data = positions.data();
+    g_gxState.arrays[GX_VA_POS].size = positions.size();
+    g_gxState.arrays[GX_VA_POS].stride = 6;
+    g_gxState.arrays[GX_VA_POS].le = false;
+    g_gxState.lastVtxFmt = GX_MAX_VTXFMT;
+    g_gxState.stateDirty = true;
+    g_gxState.pipelineStateGeneration = aurora::gx::next_gx_state_epoch();
+  }
+  void TearDown() override {
+    aurora::gfx::testing::set_vertex_staging_room(aurora::gfx::VertexBufferSize);
+    aurora::gfx::testing::set_index_staging_room(aurora::gfx::IndexBufferSize);
+    g_gxState.deindexVertices = false;
+    for (auto& desc : g_gxState.vtxDesc) {
+      desc = GX_NONE;
+    }
+    g_gxState.arrays[GX_VA_POS] = {};
+    aurora::gfx::testing::use_real_vertex_format_helpers(false);
+  }
+
+  std::array<u8, 18> positions{
+      0x00, 0x01, 0x00, 0x02, 0x00, 0x03, // element 0
+      0x10, 0x11, 0x10, 0x12, 0x10, 0x13, // element 1
+      0x20, 0x21, 0x20, 0x22, 0x20, 0x23, // element 2
+  };
+  // A triangle whose records are [index, s, t]: 9 FIFO bytes, 36 bytes of de-indexed records.
+  const std::vector<u8> triangle{static_cast<u8>(GX_TRIANGLES) | static_cast<u8>(GX_VTXFMT0), 0, 3,
+                                 2, 0xAA, 0xBB, 0, 0xCC, 0xDD, 1, 0xEE, 0xFF};
+  const std::vector<u8> fifoRecords{2, 0xAA, 0xBB, 0, 0xCC, 0xDD, 1, 0xEE, 0xFF};
+};
+
+TEST_F(GXFifoStagingTest, DeindexingStopsForTheFrameWhenTheVertexStagingRunsLow) {
+  // Room for the records themselves, but not for them and the quarter kept free.
+  aurora::gfx::testing::set_vertex_staging_room(aurora::gfx::VertexBufferSize / 4 + 32);
+  decode_fifo(triangle);
+  EXPECT_EQ(aurora::gfx::testing::last_pushed_vertices(), fifoRecords) << "the draw kept its FIFO records";
+  EXPECT_FALSE(g_gxState.deindexVertices) << "the rest of the frame does too";
+  EXPECT_EQ(aurora::gfx::g_stagingStats.deindexStops.load(), 1u);
+  EXPECT_EQ(aurora::gfx::g_stagingStats.skippedDraws.load(), 0u);
+  ASSERT_NE(aurora::gfx::get_last_draw_command<aurora::gx::DrawData>(), nullptr);
+  EXPECT_EQ(aurora::gfx::get_last_draw_command<aurora::gx::DrawData>()->vtxCount, 3u);
+  // The next draw of the frame goes the same way without a second stop.
+  g_gxState.stateDirty = true;
+  decode_fifo(triangle);
+  EXPECT_EQ(aurora::gfx::testing::last_pushed_vertices(), fifoRecords);
+  EXPECT_EQ(aurora::gfx::g_stagingStats.deindexStops.load(), 1u);
+}
+
+TEST_F(GXFifoStagingTest, ADrawWhoseFifoBytesDoNotFitIsSkipped) {
+  decode_fifo(triangle);
+  ASSERT_NE(aurora::gfx::get_last_draw_command<aurora::gx::DrawData>(), nullptr);
+  EXPECT_EQ(aurora::gfx::testing::last_pushed_vertices().size(), 36u) << "de-indexed while there is room";
+  aurora::gfx::testing::use_draw_command_tracking(true); // forgets the draw above
+  aurora::gfx::testing::set_vertex_staging_room(8);
+  g_gxState.stateDirty = false;
+  decode_fifo(triangle);
+  EXPECT_EQ(aurora::gfx::get_last_draw_command<aurora::gx::DrawData>(), nullptr) << "nothing was recorded";
+  EXPECT_EQ(aurora::gfx::g_stagingStats.skippedDraws.load(), 1u);
+  EXPECT_TRUE(g_gxState.stateDirty) << "the next draw must not merge into the one before the skipped draw";
+}
+
+TEST_F(GXFifoStagingTest, ADrawWhoseIndicesDoNotFitIsSkipped) {
+  aurora::gfx::testing::set_index_staging_room(4); // three 16-bit indices need 6
+  decode_fifo(triangle);
+  EXPECT_EQ(aurora::gfx::get_last_draw_command<aurora::gx::DrawData>(), nullptr);
+  EXPECT_EQ(aurora::gfx::g_stagingStats.skippedDraws.load(), 1u);
+  EXPECT_TRUE(g_gxState.stateDirty);
 }
 
 TEST_F(GXFifoTest, VrDirectParticleQuadsRetainSeparateCentersInFifoAndRawDraws) {
