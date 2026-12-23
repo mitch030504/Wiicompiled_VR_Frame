@@ -6,6 +6,9 @@
 namespace settings_overlay {
 // Apply persistent controller settings once Aurora has discovered host devices.
 void InitializeRuntimeSettings() noexcept;
+// Make the headset panel's and badge's ImGui contexts. Call before the first frame is presented:
+// ImGui switches to a context while creating it, and Aurora's frame worker cannot draw meanwhile.
+void PrepareHeadsetPanels();
 // Draw the F10 settings bar before each Aurora present.
 void HandleEvents(const AuroraEvent* events) noexcept;
 void Draw() noexcept;

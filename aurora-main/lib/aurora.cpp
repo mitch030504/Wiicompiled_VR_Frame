@@ -2899,14 +2899,14 @@ std::vector<PresentationJob> encode_sealed_frame(gfx::SealedFrame& sealedFrame, 
   // Ahead of every other ImGui pass of this frame: the ImGui backend keeps one projection uniform,
   // and the headset panel's canvas is not the desktop's size, so its pass has to reach the queue
   // before a desktop pass rewrites that uniform. The eyes below sample the texture it fills.
-  if (const auto panel = stereo_overlay::prepare(stereo_frame_provider_active() ? ctx.stereoOverlay.drawData : nullptr,
+  if (const auto panel = stereo_overlay::prepare(stereo_frame_provider_active() ? ctx.stereoOverlay.drawData.get() : nullptr,
                                                  ctx.stereoOverlay.widthFraction)) {
     std::lock_guard submitLock(g_queueSubmitMutex);
     g_queue.Submit(1, &panel);
   }
   // The badge's canvas has its own size too, so it gets its own submission.
   if (const auto badge =
-          stereo_overlay::prepare_badge(stereo_frame_provider_active() ? ctx.stereoOverlay.badgeDrawData : nullptr,
+          stereo_overlay::prepare_badge(stereo_frame_provider_active() ? ctx.stereoOverlay.badgeDrawData.get() : nullptr,
                                         ctx.stereoOverlay.badgeWidthFraction, ctx.stereoOverlay.badgeCenterX,
                                         ctx.stereoOverlay.badgeCenterY)) {
     std::lock_guard submitLock(g_queueSubmitMutex);

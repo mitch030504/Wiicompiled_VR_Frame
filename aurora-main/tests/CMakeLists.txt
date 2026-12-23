@@ -7,6 +7,13 @@ add_executable(cockpit_item_data_test cockpit_item_data_test.cpp)
 target_compile_features(cockpit_item_data_test PRIVATE cxx_std_20)
 add_test(NAME cockpit_item_data_test COMMAND cockpit_item_data_test)
 
+if (TARGET imgui)
+  add_executable(imgui_draw_copy_test imgui_draw_copy_test.cpp)
+  target_compile_features(imgui_draw_copy_test PRIVATE cxx_std_20)
+  target_link_libraries(imgui_draw_copy_test PRIVATE imgui)
+  add_test(NAME imgui_draw_copy_test COMMAND imgui_draw_copy_test)
+endif ()
+
 option(AURORA_GPU_SMOKE_TESTS "Build opt-in tests requiring a desktop GPU" OFF)
 if (AURORA_GPU_SMOKE_TESTS AND AURORA_ENABLE_GX AND WIN32)
   # Exercises the custom Dawn DLL's Aurora Vulkan ABI (patches/dawn). Run it with that

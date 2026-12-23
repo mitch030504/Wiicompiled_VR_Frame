@@ -20,14 +20,12 @@ ImTextureID aurora_imgui_add_texture(uint32_t width, uint32_t height, const void
 // immersive race it is the 2D layer's screen (aurora_set_stereo_hud_screen's width and distance,
 // whether or not the 2D layer is placed on it).
 //
-// The draw data belongs to the host's context and is rendered with Aurora's ImGui backend, so its
-// texture ids must be views that backend can bind (aurora_imgui_add_texture). Call this from the
-// producer before the frame is sealed, and leave the draw data untouched until the frame worker is
-// done with that frame (aurora_wait_for_frame_worker). Null hides the panel.
+// The draw data is copied here and rendered with Aurora's ImGui backend, so its texture ids must be
+// views that backend can bind (aurora_imgui_add_texture). Call this from the producer before the
+// frame is sealed. Null hides the panel.
 void aurora_imgui_set_stereo_overlay(ImDrawData* drawData, float widthFraction);
 // A small always-on-top badge for immersive races (for instance who is talking in voice chat), drawn
-// by the host with a context of its own exactly like the panel above and under the same rule for its
-// draw data. It sits on the race's 2D-layer screen, `widthFraction` of its width, centred at
+// by the host with a context of its own exactly like the panel above, its draw data copied too. It sits on the race's 2D-layer screen, `widthFraction` of its width, centred at
 // (centerX, centerY) in that screen's -1..1 coordinates (+y up) and kept on it. Unlike the panel it
 // is drawn into the eyes even in panel layer mode, and only into immersive eyes: a menu screen
 // already shows the desktop overlay. Null hides it, at no cost.

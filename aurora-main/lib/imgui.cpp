@@ -1,4 +1,5 @@
 #include "imgui.hpp"
+#include "imgui_draw_copy.hpp"
 
 #include <cstddef>
 #include <cmath>
@@ -85,6 +86,10 @@ void initialize() noexcept {
 
 void shutdown() noexcept {
   ZoneScoped;
+  {
+    std::lock_guard lock(g_stereoOverlayMutex);
+    g_stereoOverlay = {};
+  }
   // Startup can fail before either backend initializes. A context alone does
   // not mean its renderer/platform backend owns resources to release.
   if (ImGui::GetCurrentContext() != nullptr) {
@@ -231,14 +236,8 @@ void render(const wgpu::RenderPassEncoder& pass) noexcept {
   }
 }
 
-struct HostFrame {
-  ImDrawData data{};
-  std::vector<ImDrawList*> lists;
-  ~HostFrame() {
-    for (ImDrawList* list : lists) {
-      IM_DELETE(list);
-    }
-  }
+struct HostFrame : DrawDataCopy {
+  using DrawDataCopy::DrawDataCopy;
 };
 
 void host_frame_begin(const AuroraWindowSize& size) noexcept {
@@ -263,20 +262,7 @@ HostFramePtr host_frame_end() noexcept {
   ImGui::Render();
   ImDrawData* source = ImGui::GetDrawData();
   source->FramebufferScale = ImGui::GetIO().DisplayFramebufferScale;
-  auto frame = std::make_shared<HostFrame>();
-  frame->data = *source;
-  frame->data.CmdLists.clear();
-  frame->lists.reserve(static_cast<size_t>(source->CmdListsCount));
-  for (int i = 0; i < source->CmdListsCount; ++i) {
-    const ImDrawList* src = source->CmdLists[i];
-    ImDrawList* copy = IM_NEW(ImDrawList)(src->_Data);
-    copy->CmdBuffer = src->CmdBuffer;
-    copy->IdxBuffer = src->IdxBuffer;
-    copy->VtxBuffer = src->VtxBuffer;
-    copy->Flags = src->Flags;
-    frame->lists.push_back(copy);
-    frame->data.CmdLists.push_back(copy);
-  }
+  auto frame = std::make_shared<HostFrame>(*source);
   g_hostFrameOpen = false;
   g_frameDataBuilt = true;
   return frame;
@@ -376,15 +362,17 @@ ImTextureID aurora_imgui_add_texture(uint32_t width, uint32_t height, const void
 void aurora_set_stereo_panel_layer(bool enabled) { aurora::stereo_overlay::set_layer_mode(enabled); }
 
 void aurora_imgui_set_stereo_overlay(ImDrawData* drawData, float widthFraction) {
+  auto copy = aurora::imgui::copy_draw_data(drawData);
   std::lock_guard lock(aurora::imgui::g_stereoOverlayMutex);
-  aurora::imgui::g_stereoOverlay.drawData = drawData;
+  aurora::imgui::g_stereoOverlay.drawData = std::move(copy);
   aurora::imgui::g_stereoOverlay.widthFraction = drawData != nullptr ? widthFraction : 0.f;
 }
 
 void aurora_imgui_set_stereo_badge(ImDrawData* drawData, float widthFraction, float centerX, float centerY) {
+  auto copy = aurora::imgui::copy_draw_data(drawData);
   std::lock_guard lock(aurora::imgui::g_stereoOverlayMutex);
   auto& overlay = aurora::imgui::g_stereoOverlay;
-  overlay.badgeDrawData = drawData;
+  overlay.badgeDrawData = std::move(copy);
   overlay.badgeWidthFraction = drawData != nullptr ? widthFraction : 0.f;
   overlay.badgeCenterX = centerX;
   overlay.badgeCenterY = centerY;

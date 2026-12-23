@@ -3262,8 +3262,8 @@ void DrawVrSettingsPanelWindow() {
 
 // Voice chat's headset badge: who is talking, over immersive races only (menus and Flat Screen show
 // the desktop overlay already). Its own small context at the panel's pixel density, left middle of
-// the race's screen, clear of the item box (top left) and the lap and rank (right). Same draw data
-// rule as the panel below; hidden while the panel is open, which lists the same players.
+// the race's screen, clear of the item box (top left) and the lap and rank (right). Aurora copies
+// the draw data, as for the panel below; hidden while the panel is open, which lists the same players.
 struct VoiceBadge {
     ImGuiContext* context = nullptr;
     bool shown = false;
@@ -3312,9 +3312,9 @@ void DrawVoiceHeadsetBadge() {
     badge.shown = true;
 }
 
-// Called once per presented frame after the desktop menus, with the frame
-// worker done: the draw data handed to Aurora must stay put until the next
-// frame is encoded, and only the next call here rebuilds it.
+// Called once per presented frame after the desktop menus. Aurora copies the
+// draw data, because its frame worker may still be encoding this frame when
+// the next call here rebuilds it.
 void DrawVrSettingsPanel() {
     VrSettingsPanel& panel = g_vrSettingsPanel;
     if (!mkw::vr::OpenXRIsRunning() || !mkw::vr::OpenXRSettingsPanelOpen()) {
@@ -3367,6 +3367,13 @@ void ApplyInputBlockState() {
     InputBindings::SetInputBlocked(blocked);
 }
 } // namespace
+
+void PrepareHeadsetPanels() {
+    g_vrSettingsPanel.context = CreateVrSettingsPanelContext();
+    if (RuntimeProduct::IsRetroRewind()) {
+        g_voiceBadge.context = CreateVrSettingsPanelContext();
+    }
+}
 
 void InitializeRuntimeSettings() noexcept {
 #if defined(__ANDROID__)

@@ -1769,6 +1769,9 @@ int RuntimeMain(int argc, char** argv) {
                   << std::endl;
         g_auroraInitialized.store(true, std::memory_order_release);
 
+        if (openxrStartup == mkw::vr::OpenXRStartupResult::Prepared) {
+            settings_overlay::PrepareHeadsetPanels();
+        }
         if (openxrStartup == mkw::vr::OpenXRStartupResult::Prepared &&
             !mkw::vr::OpenXRStartAfterAurora(auroraInfo.backend)) {
             const std::string error = mkw::vr::OpenXRLastError();
